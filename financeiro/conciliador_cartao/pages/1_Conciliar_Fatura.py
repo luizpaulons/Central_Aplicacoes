@@ -226,16 +226,21 @@ if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
     file_bytes = uploaded_file.getvalue()
     resultado_parser = fatura_parser.processar_fatura_xlsx(io.BytesIO(file_bytes))
 
-    # Validação de layout da planilha
-    if isinstance(resultado_parser, tuple) and len(resultado_parser) == 3:
+    # Trata tanto o retorno de 4 itens (novo parser) quanto o de 3 itens (legado)
+    if isinstance(resultado_parser, tuple) and len(resultado_parser) == 4:
+        sucesso_parser, resp_venc, valor_total, lancs = resultado_parser
+        vencimento = resp_venc if sucesso_parser else None
+        msg_erro_parser = resp_venc if not sucesso_parser else ""
+    elif isinstance(resultado_parser, tuple) and len(resultado_parser) == 3:
         vencimento, valor_total, lancs = resultado_parser
+        sucesso_parser = bool(vencimento and lancs)
+        msg_erro_parser = "Arquivo fora do layout da fatura! Verifique se enviou a planilha correta do cartão de crédito."
     else:
-        vencimento, valor_total, lancs = None, 0.0, []
+        sucesso_parser, vencimento, valor_total, lancs = False, None, 0.0, []
+        msg_erro_parser = "Arquivo fora do layout da fatura! Verifique se enviou a planilha correta do cartão de crédito."
 
-    if not vencimento or not lancs:
-        st.error(
-            "❌ Arquivo fora do layout da fatura! Verifique se enviou a planilha correta do cartão de crédito."
-        )
+    if not sucesso_parser or not vencimento or not lancs:
+        st.error(f"❌ {msg_erro_parser}")
     else:
         st.session_state["fatura_atual"] = uploaded_file.name
         st.session_state["fatura_bytes"] = file_bytes
