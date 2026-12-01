@@ -23,7 +23,6 @@ os.makedirs(NOTAS_DIR, exist_ok=True)
 
 
 def obter_configuracoes_env():
-    # Recarrega o .env da pasta da aplicação caso tenha sido atualizado
     load_dotenv(BASE_DIR / ".env", override=True)
     return {
         "host": os.getenv("IMAP_HOST", ""),
@@ -69,7 +68,7 @@ def extrair_email_puro(header_from):
 def formatar_vencimento_aammdd(data_vencimento_str):
     """
     Converte datas do tipo DD/MM/AAAA para AAMMDD.
-    Ex: 05/11/2026 -> 261105
+    Ex: 05/12/2026 -> 261205
     """
     if not data_vencimento_str:
         return ""
@@ -84,29 +83,24 @@ def formatar_vencimento_aammdd(data_vencimento_str):
 def extrair_numero_e_tipo_nf(caminho_pdf, nome_arquivo=""):
     """
     1. Se for NFSe (Serviço): Extrai o número DIRETAMENTE do nome do arquivo original.
-       Exemplo: NFSe-202600002966737.pdf -> 202600002966737
     2. Se for NFe (Mercantil/DANFE): Extrai via Chave de Acesso SEFAZ (44 dígitos, posições 26 a 34).
     Retorna: (numero_nf, eh_servico)
     """
     if nome_arquivo:
-        # Padrão 1: Contém explicitamente NFSe / NFS-e seguido do número
         m_nfse_direto = re.search(r"NFS[eE]?[\s\-_]*(\d+)", nome_arquivo, re.IGNORECASE)
         if m_nfse_direto:
             num = m_nfse_direto.group(1).lstrip("0")
             return (num if num else m_nfse_direto.group(1)), True
 
-        # Padrão 2: Prefixo de CNPJ seguido do número da NFSe
         m_cnpj_num = re.search(r"^\d{14}_(\d+)\.pdf$", nome_arquivo, re.IGNORECASE)
         if m_cnpj_num:
             num = m_cnpj_num.group(1).lstrip("0")
             return (num if num else m_cnpj_num.group(1)), True
 
-        # Padrão 3: Chave de 44 dígitos no nome (DANFE / NFe)
         chaves_nome = re.findall(r"\b\d{44}\b", re.sub(r"\D", "", nome_arquivo))
         if chaves_nome:
             return chaves_nome[0][25:34].lstrip("0") or "0", False
 
-    # Leitura interna SOMENTE se NÃO for identificada como NFSe pelo nome
     if not caminho_pdf and nome_arquivo:
         caminho_pdf = os.path.join(NOTAS_DIR, nome_arquivo)
 
@@ -117,14 +111,12 @@ def extrair_numero_e_tipo_nf(caminho_pdf, nome_arquivo=""):
             for p in reader.pages[:2]:
                 texto += (p.extract_text() or "") + "\n"
 
-            # DANFE / Chave SEFAZ de 44 dígitos (11 blocos de 4 dígitos)
             m_blocos = re.search(r"(?:\b|\D)(\d{4}(?:\s+\d{4}){10})(?:\b|\D)", texto)
             if m_blocos:
                 chave = re.sub(r"\D", "", m_blocos.group(1))
                 if len(chave) == 44:
                     return chave[25:34].lstrip("0") or "0", False
 
-            # Chave após "CHAVE DE ACESSO"
             m_chave_txt = re.search(
                 r"CHAVE\s+DE\s+ACESSO[\s\S]{0,80}?([\d\s]{44,70})", texto, re.IGNORECASE
             )
@@ -158,13 +150,19 @@ def extrair_dados_email(corpo_texto):
         "data_compra": None,
         "chegou_dia": None,
         "parcelas": 1,
-        "vencimento": [],
+        "vencimento": None,
+        "datas_encontradas": [],
         "valor_nota": 0.0,
         "desconto": 0.0,
         "valor_pago": 0.0,
+        "descricao_compra": "",
     }
 
-    texto_limpo = re.sub(r"<[^>]+>", " ", corpo_texto)
+    # Preserva quebras de linha antes de limpar tags HTML para capturar a descrição
+    texto_com_quebras = re.sub(
+        r"<br\s*/?>|</p>|</div>|</tr>", "\n", corpo_texto, flags=re.IGNORECASE
+    )
+    texto_limpo = re.sub(r"<[^>]+>", " ", texto_com_quebras)
     texto_limpo = html.unescape(texto_limpo)
     texto_limpo = re.sub(r"[ \t\xa0]+", " ", texto_limpo)
 
@@ -178,13 +176,26 @@ def extrair_dados_email(corpo_texto):
     if m_compra:
         dados["data_compra"] = m_compra.group(1)
 
+    m_chegou = re.search(
+        r"Chegou\s*dia\s*:\s*(\d{2}/\d{2}/\d{2,4})", texto_limpo, re.IGNORECASE
+    )
+    if m_chegou:
+        dados["chegou_dia"] = m_chegou.group(1)
+
     m_parc = re.search(r"Parcelas?\s*:\s*(\d+)", texto_limpo, re.IGNORECASE)
     if m_parc:
         dados["parcelas"] = int(m_parc.group(1))
 
-    m_venc = re.findall(r"\b(\d{2}/\d{2}/\d{4})\b", texto_limpo)
-    if m_venc:
-        dados["vencimento"] = m_venc
+    # Captura especificamente o campo "Vencimento: DD/MM/AAAA"
+    m_venc_campo = re.search(
+        r"Vencimento\s*:\s*(\d{2}/\d{2}/\d{4})", texto_limpo, re.IGNORECASE
+    )
+    if m_venc_campo:
+        dados["vencimento"] = m_venc_campo.group(1).strip()
+
+    m_todas_datas = re.findall(r"\b(\d{2}/\d{2}/\d{4})\b", texto_limpo)
+    if m_todas_datas:
+        dados["datas_encontradas"] = m_todas_datas
 
     def converter_valor(val_str):
         if not val_str:
@@ -211,6 +222,17 @@ def extrair_dados_email(corpo_texto):
     m_pago = re.search(r"Pago\s*:\s*(?:R\$\s*)?([\d\.,]+)", texto_limpo, re.IGNORECASE)
     if m_pago:
         dados["valor_pago"] = converter_valor(m_pago.group(1))
+
+    # Captura a descrição logo após a linha "Pago: ..."
+    m_obs = re.search(
+        r"Pago\s*:\s*(?:R\$\s*)?[\d\.,]+\s*\n+(.+)",
+        texto_limpo,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_obs:
+        linhas_obs = [l.strip() for l in m_obs.group(1).splitlines() if l.strip()]
+        if linhas_obs:
+            dados["descricao_compra"] = linhas_obs[0][:140]
 
     return dados
 
@@ -252,7 +274,11 @@ def buscar_emails_imap(
             mail.logout()
             return True, []
 
-        for idx_e, eid in enumerate(messages[0].split()):
+        venc_alvo = (
+            str(data_vencimento_fatura).strip() if data_vencimento_fatura else ""
+        )
+
+        for eid in messages[0].split():
             res, msg_data = mail.fetch(eid, "(RFC822)")
             if res != "OK":
                 continue
@@ -260,19 +286,26 @@ def buscar_emails_imap(
             assunto = decodificar_texto(msg.get("Subject", ""))
             remetente = extrair_email_puro(decodificar_texto(msg.get("From", "")))
 
-            corpo = ""
+            corpo_plain = ""
+            corpo_html = ""
             partes_anexos = []
 
             if msg.is_multipart():
                 for part in msg.walk():
                     cdisp = str(part.get("Content-Disposition"))
-                    if (
-                        part.get_content_type() in ["text/plain", "text/html"]
-                        and "attachment" not in cdisp
-                    ):
+                    ctype = part.get_content_type()
+                    if ctype == "text/plain" and "attachment" not in cdisp:
                         payload = part.get_payload(decode=True)
                         if payload:
-                            corpo += payload.decode("utf-8", errors="ignore") + "\n"
+                            corpo_plain += (
+                                payload.decode("utf-8", errors="ignore") + "\n"
+                            )
+                    elif ctype == "text/html" and "attachment" not in cdisp:
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            corpo_html += (
+                                payload.decode("utf-8", errors="ignore") + "\n"
+                            )
                     elif "attachment" in cdisp or part.get_filename():
                         fn = limpar_nome_arquivo(part.get_filename())
                         if fn.lower().endswith(".pdf"):
@@ -280,28 +313,33 @@ def buscar_emails_imap(
             else:
                 payload = msg.get_payload(decode=True)
                 if payload:
-                    corpo = payload.decode("utf-8", errors="ignore")
+                    corpo_plain = payload.decode("utf-8", errors="ignore")
 
+            corpo = corpo_plain if corpo_plain.strip() else corpo_html
             dados = extrair_dados_email(corpo)
 
-            # Prefixo AAMMDD: pega da fatura ou da data no corpo do e-mail
-            venc_ref = data_vencimento_fatura or (
-                dados["vencimento"][0] if dados["vencimento"] else ""
-            )
+            # Filtra estritamente pela data de vencimento da fatura importada
+            if venc_alvo:
+                venc_email = dados.get("vencimento")
+                if venc_email:
+                    if venc_email != venc_alvo:
+                        continue
+                elif venc_alvo not in dados.get("datas_encontradas", []):
+                    continue
+
+            venc_ref = venc_alvo or dados.get("vencimento") or ""
             prefixo_data = formatar_vencimento_aammdd(venc_ref)
 
             lista_anexos = []
             lista_nfs = []
 
             for fn_orig, payload_bytes in partes_anexos:
-                # Salva temporário para análise
                 caminho_temp = os.path.join(NOTAS_DIR, f"temp_{fn_orig}")
                 with open(caminho_temp, "wb") as f_temp:
                     f_temp.write(payload_bytes)
 
                 num_nf, eh_servico = extrair_numero_e_tipo_nf(caminho_temp, fn_orig)
 
-                # Define o nome oficial conforme as regras
                 if prefixo_data and num_nf and num_nf != "-":
                     tipo_tag = "NFSe" if eh_servico else "NF"
                     nome_padronizado = f"{prefixo_data}-{tipo_tag}{num_nf}.pdf"
@@ -312,14 +350,14 @@ def buscar_emails_imap(
                 if os.path.exists(caminho_final):
                     try:
                         os.remove(caminho_final)
-                    except:
+                    except Exception:
                         pass
 
                 os.replace(caminho_temp, caminho_final)
                 lista_anexos.append(nome_padronizado)
                 lista_nfs.append(num_nf)
 
-            dados["numero_item"] = idx_e + 1
+            dados["numero_item"] = len(compras_email) + 1
             dados["remetente"] = remetente
             dados["assunto"] = assunto
             dados["anexos_nf"] = lista_anexos
