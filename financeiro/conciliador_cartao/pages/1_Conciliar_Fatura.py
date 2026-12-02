@@ -593,8 +593,10 @@ if lancamentos:
                         if nome_comp != "Não identificado":
                             melhor_item["comprador"] = nome_comp
 
-                        melhor_item["anexos_nf"] = anexos_email
-                        melhor_item["numeros_nf"] = numeros_nf_email
+                        # Se o e-mail do mês trouxe PDF novo, grava a nota fiscal específica deste mês
+                        if anexos_email:
+                            melhor_item["anexos_nf"] = anexos_email
+                            melhor_item["numeros_nf"] = numeros_nf_email
 
                         obs_p = (
                             f" (Parcela {melhor_item.get('parcela')})"
