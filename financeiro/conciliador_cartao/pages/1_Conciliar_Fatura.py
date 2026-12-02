@@ -40,6 +40,8 @@ if "valor_total_atual" not in st.session_state:
     st.session_state["valor_total_atual"] = 0.0
 if "versao_ui" not in st.session_state:
     st.session_state["versao_ui"] = 0
+if "filtro_ativo" not in st.session_state:
+    st.session_state["filtro_ativo"] = "PENDENTES"  # ou "TODOS" como padrão inicial
 
 
 def forcar_atualizacao_widgets():
@@ -676,7 +678,7 @@ if lancamentos:
     with col_f:
         filtro_sel = st.radio(
             "Filtrar lançamentos:",
-            ["TODOS", "PENDENTES", "CONCILIADOS", "PARCELADOS"],
+            options=["TODOS", "PENDENTES", "CONCILIADOS", "PARCELADOS"],
             format_func=lambda x: (
                 f"Todos ({total_itens})"
                 if x == "TODOS"
@@ -690,6 +692,7 @@ if lancamentos:
                     )
                 )
             ),
+            key="filtro_ativo",
             horizontal=True,
         )
     with col_ord:
