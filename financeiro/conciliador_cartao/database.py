@@ -334,13 +334,19 @@ def salvar_recorrencia(tipo, fornecedor, valor, comprador="Empresa", obs=""):
 
     forn_limpo = str(fornecedor).strip()
     tipo_limpo = str(tipo).strip()
+    comp_limpo = str(comprador).strip() or "Empresa"
 
+    # Só considera duplicada se tiver mesmo fornecedor, mesmo tipo, mesmo valor E mesma observação de origem
     cursor.execute(
         """
         SELECT id FROM recorrencias
-        WHERE UPPER(fornecedor_padrao) = UPPER(?) AND UPPER(tipo_recorrencia) = UPPER(?)
+        WHERE UPPER(fornecedor_padrao) = UPPER(?)
+          AND UPPER(tipo_recorrencia) = UPPER(?)
+          AND ABS(valor_esperado - ?) < 0.05
+          AND UPPER(comprador) = UPPER(?)
+          AND observacao = ?
     """,
-        (forn_limpo, tipo_limpo),
+        (forn_limpo, tipo_limpo, float(valor), comp_limpo, obs),
     )
     existente = cursor.fetchone()
 
@@ -351,7 +357,7 @@ def salvar_recorrencia(tipo, fornecedor, valor, comprador="Empresa", obs=""):
             SET valor_esperado = ?, comprador = ?, observacao = ?
             WHERE id = ?
         """,
-            (float(valor), comprador, obs, existente[0]),
+            (float(valor), comp_limpo, obs, existente[0]),
         )
     else:
         cursor.execute(
@@ -359,7 +365,7 @@ def salvar_recorrencia(tipo, fornecedor, valor, comprador="Empresa", obs=""):
             INSERT INTO recorrencias (tipo_recorrencia, fornecedor_padrao, valor_esperado, comprador, observacao)
             VALUES (?, ?, ?, ?, ?)
         """,
-            (tipo_limpo, forn_limpo, float(valor), comprador, obs),
+            (tipo_limpo, forn_limpo, float(valor), comp_limpo, obs),
         )
 
     conn.commit()

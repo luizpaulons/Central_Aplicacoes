@@ -42,7 +42,12 @@ if "data_fechamento_atual" not in st.session_state:
     st.session_state["data_fechamento_atual"] = None
 if "versao_ui" not in st.session_state:
     st.session_state["versao_ui"] = 0
-if "filtro_ativo" not in st.session_state:
+if "filtro_ativo" not in st.session_state or st.session_state["filtro_ativo"] not in [
+    "TODOS",
+    "PENDENTES",
+    "CONCILIADOS",
+    "PARCELADOS",
+]:
     st.session_state["filtro_ativo"] = "TODOS"
 
 
@@ -322,29 +327,67 @@ def aplicar_regras_iniciais_nova_fatura(vencimento, lancs):
     normalizar_itens_lancamentos(lancs)
     consolidar_parcelas_mes_anterior(vencimento, lancs)
 
+    # Controla IDs de recorrências já consumidas nesta fatura (suporta 2+ assinaturas iguais no mesmo mês)
+    recorrencias_usadas = set()
+
     for it in lancs:
         if it.get("status") == "CONCILIADO":
             continue
+        nome_forn = it.get("fornecedor", it.get("descricao", "")).upper()
+
+        # Primeiro busca match exato de fornecedor + valor
+        rec_encontrada = None
         for rec in recorrencias_ativas:
-            rec_tipo, rec_forn, rec_val, rec_comp = (
+            rec_id, rec_tipo, rec_forn, rec_val, rec_comp = (
+                rec[0],
                 rec[1],
                 rec[2].upper(),
-                rec[3],
+                float(rec[3]),
                 rec[4],
             )
-            nome_forn = it.get("fornecedor", it.get("descricao", "")).upper()
-            if rec_forn in nome_forn:
-                if abs(it["valor"] - rec_val) < 0.05:
-                    it["status"] = "CONCILIADO"
-                    it["tipo"] = rec_tipo
-                    if rec_comp:
-                        it["comprador"] = rec_comp
-                    it["observacao"] = f"{rec_tipo} validada automaticamente"
-                else:
-                    it["status"] = "PENDENTE"
-                    it["observacao"] = (
-                        f"ALERTA: {rec_tipo} com valor divergente! Esperado: R$ {rec_val:,.2f}"
-                    )
+            if rec_id in recorrencias_usadas:
+                continue
+            if rec_forn in nome_forn and abs(float(it["valor"]) - rec_val) < 0.05:
+                rec_encontrada = rec
+                break
+
+        # Se não achou com valor igual, verifica se o fornecedor existe com valor divergente
+        if not rec_encontrada:
+            for rec in recorrencias_ativas:
+                rec_id, rec_tipo, rec_forn, rec_val, rec_comp = (
+                    rec[0],
+                    rec[1],
+                    rec[2].upper(),
+                    float(rec[3]),
+                    rec[4],
+                )
+                if rec_id in recorrencias_usadas:
+                    continue
+                if rec_forn in nome_forn:
+                    rec_encontrada = rec
+                    break
+
+        if rec_encontrada:
+            rec_id, rec_tipo, rec_forn, rec_val, rec_comp = (
+                rec_encontrada[0],
+                rec_encontrada[1],
+                rec_encontrada[2].upper(),
+                float(rec_encontrada[3]),
+                rec_encontrada[4],
+            )
+            recorrencias_usadas.add(rec_id)
+            if abs(float(it["valor"]) - rec_val) < 0.05:
+                it["status"] = "CONCILIADO"
+                it["tipo"] = rec_tipo
+                it["recorrente_salvo"] = True
+                if rec_comp:
+                    it["comprador"] = rec_comp
+                it["observacao"] = f"{rec_tipo} validada automaticamente"
+            else:
+                it["status"] = "PENDENTE"
+                it["observacao"] = (
+                    f"ALERTA: {rec_tipo} com valor divergente! Esperado: R$ {rec_val:,.2f}"
+                )
 
     padronizar_anexos_fatura(vencimento, lancs)
     sincronizar_compradores_e_emails(lancs)
@@ -387,13 +430,11 @@ def carregar_fatura_do_banco(venc_alvo, nome_arq_fallback=""):
     return True
 
 
-# Carrega fatura mais recente do banco se a sessão estiver vazia
 if not st.session_state["lancamentos"]:
     faturas_cadastradas = database.listar_faturas()
     if faturas_cadastradas:
         carregar_fatura_do_banco(faturas_cadastradas[0][2], faturas_cadastradas[0][1])
 
-# Barra Superior: 1. Upload | 2. Consultar por Vencimento | 3. Ler E-mails
 faturas_disponiveis = database.listar_faturas()
 opcoes_vencimentos = [f[2] for f in faturas_disponiveis]
 mapa_info_faturas = {f[2]: f"{f[2]} — {f[4]} ({f[1]})" for f in faturas_disponiveis}
@@ -431,7 +472,6 @@ with col3:
         "📥 Buscar E-mails da Pasta 'Cartao de credito'", width="stretch"
     )
 
-# Processa novo upload de planilha .xlsx
 if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
     file_bytes = uploaded_file.getvalue()
     resultado_parser = fatura_parser.processar_fatura_xlsx(io.BytesIO(file_bytes))
@@ -498,7 +538,6 @@ if lancamentos:
                 forcar_atualizacao_widgets()
                 st.rerun()
 
-    # Banner explícito de situação quando a fatura consultada já está fechada
     if fatura_fechada:
         col_aviso, col_reabrir = st.columns([3.5, 1])
         with col_aviso:
@@ -697,7 +736,7 @@ if lancamentos:
             df_em = pd.DataFrame(dados_tabela_email).set_index("Nº")
             st.dataframe(df_em, width="stretch")
 
-    # Controles de Filtros e Ordenação (preservando filtro_ativo)
+    # Controles de Filtros e Ordenação (com index explícito para nunca desmarcar o radio)
     st.markdown("### Lançamentos da Fatura")
     total_itens = len(lancamentos)
     conciliados_count = sum(
@@ -708,11 +747,18 @@ if lancamentos:
     pendentes_count = total_itens - conciliados_count
     parcelados_count = sum(1 for x in lancamentos if detectar_parcelamento(x)[0])
 
+    opcoes_filtro = ["TODOS", "PENDENTES", "CONCILIADOS", "PARCELADOS"]
+    filtro_atual_seguro = st.session_state.get("filtro_ativo", "TODOS")
+    if filtro_atual_seguro not in opcoes_filtro:
+        filtro_atual_seguro = "TODOS"
+        st.session_state["filtro_ativo"] = "TODOS"
+
     col_f, col_ord = st.columns([1.8, 1])
     with col_f:
         filtro_sel = st.radio(
             "Filtrar lançamentos:",
-            options=["TODOS", "PENDENTES", "CONCILIADOS", "PARCELADOS"],
+            options=opcoes_filtro,
+            index=opcoes_filtro.index(filtro_atual_seguro),
             format_func=lambda x: (
                 f"Todos ({total_itens})"
                 if x == "TODOS"
@@ -740,6 +786,7 @@ if lancamentos:
                 "Valor (Menor)",
                 "Fornecedor",
             ],
+            key="ordenacao_ativa",
         )
 
     indices = list(range(len(lancamentos)))
@@ -785,7 +832,21 @@ if lancamentos:
     v_ui = st.session_state.get("versao_ui", 0)
 
     def ao_mudar_comprador(idx_alterado, chave_widget):
-        lancamentos[idx_alterado]["comprador"] = st.session_state[chave_widget]
+        novo_comp = st.session_state[chave_widget]
+        lancamentos[idx_alterado]["comprador"] = novo_comp
+        # Se já estiver marcado como Assinatura/Contrato, atualiza também o comprador na recorrência
+        if lancamentos[idx_alterado].get("tipo") in ["Assinatura", "Contrato"]:
+            forn_r = lancamentos[idx_alterado].get("fornecedor") or lancamentos[
+                idx_alterado
+            ].get("descricao", "")
+            val_r = float(lancamentos[idx_alterado].get("valor") or 0.0)
+            database.salvar_recorrencia(
+                tipo=lancamentos[idx_alterado]["tipo"],
+                fornecedor=forn_r,
+                valor=val_r,
+                comprador=novo_comp,
+                obs=f"Salvo da fatura de {vencimento} (item {idx_alterado + 1})",
+            )
         database.salvar_fatura(
             st.session_state.get("fatura_atual") or "Fatura",
             vencimento,
@@ -795,37 +856,34 @@ if lancamentos:
 
     def ao_mudar_acao_manual(idx_alterado, chave_widget):
         nova_acao = st.session_state.get(chave_widget, "Pendente")
-        if nova_acao == "Pendente":
-            lancamentos[idx_alterado]["status"] = "PENDENTE"
-            lancamentos[idx_alterado]["tipo"] = ""
-            lancamentos[idx_alterado]["recorrente_salvo"] = False
-        else:
-            lancamentos[idx_alterado]["status"] = "CONCILIADO"
-            lancamentos[idx_alterado]["tipo"] = nova_acao
-        database.salvar_fatura(
-            st.session_state.get("fatura_atual") or "Fatura",
-            vencimento,
-            valor_total,
-            lancamentos,
-        )
-
-    def registrar_assinatura_contrato(idx_alterado):
         item_alvo = lancamentos[idx_alterado]
-        tipo_rec = item_alvo.get("tipo") or "Assinatura"
-        forn_rec = item_alvo.get("fornecedor") or item_alvo.get("descricao", "")
-        comp_rec = item_alvo.get("comprador") or "Empresa"
-        val_rec = float(item_alvo.get("valor") or 0.0)
 
-        database.salvar_recorrencia(
-            tipo=tipo_rec,
-            fornecedor=forn_rec,
-            valor=val_rec,
-            comprador=comp_rec,
-            obs=f"Salvo da fatura de {vencimento}",
-        )
-        item_alvo["status"] = "CONCILIADO"
-        item_alvo["tipo"] = tipo_rec
-        item_alvo["recorrente_salvo"] = True
+        if nova_acao == "Pendente":
+            item_alvo["status"] = "PENDENTE"
+            item_alvo["tipo"] = ""
+            item_alvo["recorrente_salvo"] = False
+        elif nova_acao in ["Assinatura", "Contrato"]:
+            item_alvo["status"] = "CONCILIADO"
+            item_alvo["tipo"] = nova_acao
+            item_alvo["recorrente_salvo"] = True
+            forn_rec = item_alvo.get("fornecedor") or item_alvo.get("descricao", "")
+            comp_rec = item_alvo.get("comprador") or "Empresa"
+            val_rec = float(item_alvo.get("valor") or 0.0)
+
+            # Grava imediatamente na tabela Assinaturas & Contratos antes de qualquer filtro ocultar o item
+            database.salvar_recorrencia(
+                tipo=nova_acao,
+                fornecedor=forn_rec,
+                valor=val_rec,
+                comprador=comp_rec,
+                obs=f"Salvo da fatura de {vencimento} (item {idx_alterado + 1})",
+            )
+            st.toast(f"✔ {nova_acao} de '{forn_rec}' salva em Assinaturas & Contratos!")
+        else:
+            item_alvo["status"] = "CONCILIADO"
+            item_alvo["tipo"] = nova_acao
+            item_alvo["recorrente_salvo"] = False
+
         database.salvar_fatura(
             st.session_state.get("fatura_atual") or "Fatura",
             vencimento,
@@ -963,15 +1021,7 @@ if lancamentos:
                     )
 
                     if acao in ["Assinatura", "Contrato"]:
-                        if not item.get("recorrente_salvo", False):
-                            st.button(
-                                f"💾 Salvar {acao}",
-                                key=f"btn_rec_{vencimento}_{v_ui}_{idx}",
-                                on_click=registrar_assinatura_contrato,
-                                args=(idx,),
-                            )
-                        else:
-                            st.caption(f"✔ Salvo em Assinaturas & Contratos")
+                        st.caption(f"✔ Salvo em Assinaturas & Contratos")
 
             # 8. Status + Badge Parcelado abaixo
             with c8:
@@ -1026,9 +1076,6 @@ if lancamentos:
                 if st.button("🔒 Fechar Fatura Definitivamente", type="primary"):
                     database.fechar_fatura(vencimento, lancamentos)
                     st.session_state["fatura_fechada"] = True
-                    st.session_state["data_fechamento_atual"] = datetime.now().strftime(
-                        "%d/%m/%Y %H:%M"
-                    )
                     st.success("Fatura fechada e consolidada com sucesso!")
                     st.rerun()
 else:
