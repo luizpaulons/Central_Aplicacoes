@@ -46,7 +46,7 @@ def limpar_widgets_sessao():
             del st.session_state[k]
 
 
-def calcular_proximidade_datas(data_compra_str, data_fatura_str):
+def calcular_proximidade_datas(data_compra_str, data_fatura_str, eh_parcelado=False):
     if not data_compra_str or not data_fatura_str:
         return 50
     try:
@@ -54,6 +54,11 @@ def calcular_proximidade_datas(data_compra_str, data_fatura_str):
         partes_fatura = data_fatura_str.split("/")
         dia_c, mes_c = int(partes_compra[0]), int(partes_compra[1])
         dia_f, mes_f = int(partes_fatura[0]), int(partes_fatura[1])
+
+        # Em compras parceladas, o dia da compra costuma ser idêntico ou muito próximo, mesmo em meses diferentes
+        if eh_parcelado:
+            return abs(dia_f - dia_c)
+
         if mes_c == mes_f:
             return abs(dia_f - dia_c)
         elif abs(mes_f - mes_c) == 1:
@@ -244,7 +249,6 @@ def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
 def sincronizar_compradores_e_emails(lista_lancs):
     normalizar_itens_lancamentos(lista_lancs)
 
-    # Atualiza comprador somente nos itens que já têm email_remetente gravado
     for idx_it, it in enumerate(lista_lancs):
         rem_salvo = str(it.get("email_remetente") or "").strip().lower()
         if rem_salvo and rem_salvo in mapa_compradores:
@@ -261,6 +265,7 @@ def sincronizar_compradores_e_emails(lista_lancs):
         nome_comp = mapa_compradores.get(rem_email)
         anexos_email = e.get("anexos_nf", [])
         v_pago = float(e.get("valor_pago") or 0.0)
+        parcelas_e = int(e.get("parcelas") or 1)
         tipo_email = str(e.get("tipo") or "Fiscal").strip().capitalize()
         data_compra_e = str(e.get("data_compra") or "").strip()
 
@@ -276,18 +281,21 @@ def sincronizar_compradores_e_emails(lista_lancs):
             )
 
             val_it = float(it.get("valor") or 0.0)
-            match_valor = abs(val_it - v_pago) < 0.05
-            if not match_valor and e.get("parcelas", 1) > 1:
-                match_valor = abs(val_it - (v_pago / e["parcelas"])) < 0.08
+            match_valor_cheio = abs(val_it - v_pago) < 0.05
+            match_valor_parc = (parcelas_e > 1) and (
+                abs(val_it - (v_pago / parcelas_e)) < 0.08
+            )
 
-            # Se não tem anexo (ex: Gerencial), exige também proximidade de data para não vincular valor igual de outro dia
+            eh_parc_item, _, _ = detectar_parcelamento(it)
+            eh_parc_geral = (parcelas_e > 1) or eh_parc_item
+
             if match_anexo:
                 deu_match = True
-            elif match_valor:
+            elif match_valor_cheio or match_valor_parc:
                 diff = calcular_proximidade_datas(
-                    data_compra_e, it.get("data_fatura", "")
+                    data_compra_e, it.get("data_fatura", ""), eh_parcelado=eh_parc_geral
                 )
-                deu_match = (diff <= 5) if data_compra_e else True
+                deu_match = (diff <= 10) if data_compra_e else True
             else:
                 deu_match = False
 
@@ -537,8 +545,14 @@ if lancamentos:
                                 match_valor = True
 
                         if match_valor:
+                            eh_parc_item, _, _ = detectar_parcelamento(it)
+                            eh_parc_geral = (
+                                email_compra.get("parcelas", 1) > 1
+                            ) or eh_parc_item
                             diff_dias = calcular_proximidade_datas(
-                                data_compra_email, it.get("data_fatura", "")
+                                data_compra_email,
+                                it.get("data_fatura", ""),
+                                eh_parcelado=eh_parc_geral,
                             )
                             forn_it = (
                                 it.get("fornecedor") or it.get("descricao", "")
