@@ -158,35 +158,34 @@ def extrair_dados_email(corpo_texto):
         "descricao_compra": "",
     }
 
-    # Preserva quebras de linha antes de limpar tags HTML para capturar a descrição
-    texto_com_quebras = re.sub(
-        r"<br\s*/?>|</p>|</div>|</tr>", "\n", corpo_texto, flags=re.IGNORECASE
+    # Converte quebras HTML em \n e remove TODAS as tags (inclusive <b>Tipo:</b>) antes do regex
+    texto_sem_tags = re.sub(
+        r"<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", corpo_texto, flags=re.IGNORECASE
     )
-    texto_limpo = re.sub(r"<[^>]+>", " ", texto_com_quebras)
-    texto_limpo = html.unescape(texto_limpo)
+    texto_sem_tags = re.sub(r"<[^>]+>", "", texto_sem_tags)
+    texto_limpo = html.unescape(texto_sem_tags)
     texto_limpo = re.sub(r"[ \t\xa0]+", " ", texto_limpo)
 
     m_tipo = re.search(r"Tipo\s*:\s*(Fiscal|Gerencial)", texto_limpo, re.IGNORECASE)
     if m_tipo:
-        dados["tipo"] = m_tipo.group(1).capitalize()
+        dados["tipo"] = m_tipo.group(1).strip().capitalize()
 
     m_compra = re.search(
         r"Compra\s*dia\s*:\s*(\d{2}/\d{2}/\d{2,4})", texto_limpo, re.IGNORECASE
     )
     if m_compra:
-        dados["data_compra"] = m_compra.group(1)
+        dados["data_compra"] = m_compra.group(1).strip()
 
     m_chegou = re.search(
         r"Chegou\s*dia\s*:\s*(\d{2}/\d{2}/\d{2,4})", texto_limpo, re.IGNORECASE
     )
     if m_chegou:
-        dados["chegou_dia"] = m_chegou.group(1)
+        dados["chegou_dia"] = m_chegou.group(1).strip()
 
     m_parc = re.search(r"Parcelas?\s*:\s*(\d+)", texto_limpo, re.IGNORECASE)
     if m_parc:
         dados["parcelas"] = int(m_parc.group(1))
 
-    # Captura especificamente o campo "Vencimento: DD/MM/AAAA"
     m_venc_campo = re.search(
         r"Vencimento\s*:\s*(\d{2}/\d{2}/\d{4})", texto_limpo, re.IGNORECASE
     )
@@ -196,6 +195,44 @@ def extrair_dados_email(corpo_texto):
     m_todas_datas = re.findall(r"\b(\d{2}/\d{2}/\d{4})\b", texto_limpo)
     if m_todas_datas:
         dados["datas_encontradas"] = m_todas_datas
+
+    def converter_valor(val_str):
+        if not val_str:
+            return 0.0
+        val = re.sub(r"[^\d,\.]", "", val_str)
+        val = val.strip().replace(".", "").replace(",", ".")
+        try:
+            return float(val)
+        except ValueError:
+            return 0.0
+
+    m_vnota = re.search(
+        r"Valor\s+da\s+nota\s*:\s*(?:R\$\s*)?([\d\.,]+)", texto_limpo, re.IGNORECASE
+    )
+    if m_vnota:
+        dados["valor_nota"] = converter_valor(m_vnota.group(1))
+
+    m_desc = re.search(
+        r"Desconto\s*:\s*(?:R\$\s*)?([\d\.,]+)", texto_limpo, re.IGNORECASE
+    )
+    if m_desc:
+        dados["desconto"] = converter_valor(m_desc.group(1))
+
+    m_pago = re.search(r"Pago\s*:\s*(?:R\$\s*)?([\d\.,]+)", texto_limpo, re.IGNORECASE)
+    if m_pago:
+        dados["valor_pago"] = converter_valor(m_pago.group(1))
+
+    m_obs = re.search(
+        r"Pago\s*:\s*(?:R\$\s*)?[\d\.,]+\s*\n+(.+)",
+        texto_limpo,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_obs:
+        linhas_obs = [l.strip() for l in m_obs.group(1).splitlines() if l.strip()]
+        if linhas_obs:
+            dados["descricao_compra"] = linhas_obs[0][:140]
+
+    return dados
 
     def converter_valor(val_str):
         if not val_str:
