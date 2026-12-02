@@ -6,12 +6,18 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_FILE = str(BASE_DIR / "conciliacao.db")
+DB_PATH = DB_FILE  # Alias de compatibilidade
+
+
+def conectar():
+    return sqlite3.connect(DB_FILE, check_same_thread=False)
 
 
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = conectar()
     cursor = conn.cursor()
 
+    # Tabela principal de faturas
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS faturas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,12 +30,13 @@ def init_db():
         )
     """)
 
-    # Adiciona a coluna data_fechamento caso a tabela já exista
+    # Garante coluna data_fechamento em bancos legados
     try:
         cursor.execute("ALTER TABLE faturas ADD COLUMN data_fechamento TEXT")
     except sqlite3.OperationalError:
         pass
 
+    # Tabela de compradores e e-mails corporativos
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS compradores (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,6 +45,7 @@ def init_db():
         )
     """)
 
+    # Tabela de assinaturas e contratos recorrentes
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS recorrencias (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,189 +57,129 @@ def init_db():
         )
     """)
 
-    conn.commit()
-    conn.close()
-
-
-def listar_compradores():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT email, nome FROM compradores ORDER BY nome ASC")
-    rows = cursor.fetchall()
-    conn.close()
-    return {row[0].lower().strip(): row[1] for row in rows}
-
-
-def salvar_comprador(email, nome):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT OR REPLACE INTO compradores (email, nome)
-        VALUES (?, ?)
-    """,
-        (email.lower().strip(), nome.strip()),
-    )
-    conn.commit()
-    conn.close()
-
-
-def excluir_comprador(email):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM compradores WHERE email = ?", (email.lower().strip(),))
-    conn.commit()
-    conn.close()
-
-
-def salvar_recorrencia(tipo, fornecedor, valor, comprador, obs=""):
-    init_db()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    # Evita duplicidade do mesmo fornecedor e valor
-    cursor.execute(
-        "SELECT id FROM recorrencias WHERE UPPER(fornecedor) = UPPER(?) AND ABS(valor - ?) < 0.05",
-        (fornecedor.strip(), float(valor)),
-    )
-    existente = cursor.fetchone()
-    if existente:
-        cursor.execute(
-            "UPDATE recorrencias SET tipo = ?, comprador = ?, obs = ? WHERE id = ?",
-            (tipo, comprador, obs, existente[0]),
+    # Tabela de histórico de confrontos com o ERP/CHB
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS confrontos (
+            vencimento TEXT PRIMARY KEY,
+            data_salvamento TEXT,
+            resultado_json TEXT
         )
-    else:
-        cursor.execute(
-            "INSERT INTO recorrencias (tipo, fornecedor, valor, comprador, obs) VALUES (?, ?, ?, ?, ?)",
-            (tipo, fornecedor.strip(), float(valor), comprador, obs),
-        )
+    """)
+
     conn.commit()
     conn.close()
 
 
-def listar_recorrencias():
+# ==========================================================
+# FUNÇÕES DE FATURAS E CONCILIAÇÃO
+# ==========================================================
+def salvar_fatura(nome_arquivo, data_vencimento, valor_total, lancamentos):
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = conectar()
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, tipo, fornecedor, valor, comprador, obs FROM recorrencias ORDER BY id DESC"
-    )
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
+    dados_json = json.dumps(lancamentos, ensure_ascii=False)
 
-
-def excluir_recorrencia(recorrencia_id):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM recorrencias WHERE id = ?", (recorrencia_id,))
-    conn.commit()
-    conn.close()
-
-
-def buscar_nf_parcela_1(descricao_base):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT dados_conciliados FROM faturas")
-    rows = cursor.fetchall()
-    conn.close()
-
-    desc_limpa = descricao_base.split("PARC")[0].strip().upper()
-
-    for row in rows:
-        try:
-            itens = json.loads(row[0])
-            for it in itens:
-                desc_ant = it.get("descricao", it.get("fornecedor", "")).upper()
-                parc_ant = it.get("parcela", "")
-                anexos_ant = it.get("anexos_nf", [])
-
-                if desc_limpa in desc_ant and (
-                    parc_ant.startswith("1/") or "PARC 01" in desc_ant
-                ):
-                    if anexos_ant:
-                        return anexos_ant, it.get("comprador", "")
-        except:
-            continue
-    return [], ""
-
-
-def salvar_fatura(nome_arquivo, vencimento, valor_total, dados_lista):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
     cursor.execute(
         """
         INSERT INTO faturas (nome_arquivo, data_vencimento, valor_total, status, dados_conciliados)
         VALUES (?, ?, ?, 'ABERTA', ?)
         ON CONFLICT(data_vencimento) DO UPDATE SET
-            nome_arquivo=excluded.nome_arquivo,
-            valor_total=excluded.valor_total,
-            dados_conciliados=excluded.dados_conciliados
+            nome_arquivo = excluded.nome_arquivo,
+            valor_total = excluded.valor_total,
+            dados_conciliados = excluded.dados_conciliados
     """,
-        (
-            nome_arquivo,
-            vencimento,
-            valor_total,
-            json.dumps(dados_lista, ensure_ascii=False),
-        ),
+        (nome_arquivo, str(data_vencimento).strip(), float(valor_total), dados_json),
     )
+
     conn.commit()
     conn.close()
 
 
-def fechar_fatura(vencimento, dados_lista):
-    agora_formatado = datetime.now().strftime("%d/%m/%Y %H:%M")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        UPDATE faturas 
-        SET status = 'FECHADA', data_fechamento = ?, dados_conciliados = ? 
-        WHERE data_vencimento = ?
-    """,
-        (agora_formatado, json.dumps(dados_lista, ensure_ascii=False), vencimento),
-    )
-    conn.commit()
-    conn.close()
-
-
-def reabrir_fatura(vencimento):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE faturas SET status = 'ABERTA', data_fechamento = NULL WHERE data_vencimento = ?",
-        (vencimento,),
-    )
-    conn.commit()
-    conn.close()
-
-
-def carregar_fatura(vencimento):
-    conn = sqlite3.connect(DB_FILE)
+def carregar_fatura(data_vencimento):
+    init_db()
+    conn = conectar()
     cursor = conn.cursor()
     cursor.execute(
         "SELECT status, dados_conciliados FROM faturas WHERE data_vencimento = ?",
-        (vencimento,),
+        (str(data_vencimento).strip(),),
     )
     row = cursor.fetchone()
     conn.close()
-    if row:
-        return row[0], json.loads(row[1])
+
+    if row and row[1]:
+        try:
+            return row[0], json.loads(row[1])
+        except Exception:
+            return row[0], []
     return None, None
 
 
-def listar_faturas():
-    conn = sqlite3.connect(DB_FILE)
+def fechar_fatura(data_vencimento, lancamentos):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    dados_json = json.dumps(lancamentos, ensure_ascii=False)
+    agora = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    cursor.execute(
+        """
+        UPDATE faturas
+        SET status = 'FECHADA',
+            data_fechamento = ?,
+            dados_conciliados = ?
+        WHERE data_vencimento = ?
+    """,
+        (agora, dados_json, str(data_vencimento).strip()),
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def reabrir_fatura(data_vencimento):
+    init_db()
+    conn = conectar()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, nome_arquivo, data_vencimento, valor_total, status, data_fechamento FROM faturas ORDER BY id DESC"
+        """
+        UPDATE faturas
+        SET status = 'ABERTA',
+            data_fechamento = NULL
+        WHERE data_vencimento = ?
+    """,
+        (str(data_vencimento).strip(),),
     )
+    conn.commit()
+    conn.close()
+
+
+def listar_faturas():
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, nome_arquivo, data_vencimento, valor_total, status, data_fechamento
+        FROM faturas
+        ORDER BY id DESC
+    """)
     rows = cursor.fetchall()
     conn.close()
     return rows
 
 
+def excluir_fatura(fatura_id):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM faturas WHERE id = ?", (int(fatura_id),))
+    conn.commit()
+    conn.close()
+
+
+# ==========================================================
+# HISTÓRICO DE PARCELAS (MÊS ANTERIOR E PARCELA 01)
+# ==========================================================
 def _normalizar_base_fornecedor(nome):
-    """Remove indicadores de parcela (PARC 05/10, 02D12, etc.) para comparar o fornecedor raiz."""
     txt = str(nome or "").upper().strip()
     txt = re.sub(r"\*?\s*PARC(?:ELA)?\s*\d{1,2}\s*/\s*\d{1,2}.*$", "", txt)
     txt = re.sub(r"\b(?:AUTO)?\d{1,2}D\d{1,2}\b.*$", "", txt)
@@ -248,13 +196,7 @@ def _parse_vencimento_dt(venc_str):
 def buscar_historico_parcela_anterior(
     fornecedor_atual, valor_atual, vencimento_atual_str, data_compra_str=""
 ):
-    """
-    Busca na fatura do mês anterior (e anteriores) se essa compra parcelada já foi tratada,
-    herdando status, comprador, tipo, anexos_nf e numeros_nf.
-    """
-    faturas = (
-        listar_faturas()
-    )  # Retorna lista de tuplas (id, nome_arquivo, vencimento, valor_total, status, ...)
+    faturas = listar_faturas()
     if not faturas:
         return None
 
@@ -263,7 +205,6 @@ def buscar_historico_parcela_anterior(
     if not base_forn_atual:
         return None
 
-    # Ordena as faturas anteriores da mais recente para a mais antiga (priorizando o mês anterior)
     faturas_anteriores = []
     for f in faturas:
         venc_f = f[2]
@@ -310,3 +251,183 @@ def buscar_historico_parcela_anterior(
                 }
 
     return None
+
+
+def buscar_nf_parcela_1(fornecedor_atual):
+    base_atual = _normalizar_base_fornecedor(fornecedor_atual)
+    if not base_atual:
+        return [], "Não identificado"
+
+    for f in listar_faturas():
+        _, itens = carregar_fatura(f[2])
+        if not itens:
+            continue
+        for it in itens:
+            forn_it = it.get("fornecedor") or it.get("descricao", "")
+            if _normalizar_base_fornecedor(forn_it) == base_atual:
+                anexos = it.get("anexos_nf", [])
+                if anexos:
+                    return anexos, it.get("comprador", "Não identificado")
+
+    return [], "Não identificado"
+
+
+# ==========================================================
+# FUNÇÕES DE COMPRADORES / E-MAILS
+# ==========================================================
+def salvar_comprador(email, nome):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    email_limpo = str(email).strip().lower()
+    nome_limpo = str(nome).strip()
+
+    cursor.execute(
+        """
+        INSERT INTO compradores (email, nome)
+        VALUES (?, ?)
+        ON CONFLICT(email) DO UPDATE SET nome = excluded.nome
+    """,
+        (email_limpo, nome_limpo),
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def listar_compradores():
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("SELECT email, nome FROM compradores ORDER BY nome ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    return {r[0]: r[1] for r in rows}
+
+
+def listar_compradores_detalhado():
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, email, nome FROM compradores ORDER BY id ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def excluir_comprador(comprador_id):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM compradores WHERE id = ?", (int(comprador_id),))
+    conn.commit()
+    conn.close()
+
+
+# ==========================================================
+# FUNÇÕES DE ASSINATURAS E CONTRATOS (RECORRÊNCIAS)
+# ==========================================================
+def salvar_recorrencia(tipo, fornecedor, valor, comprador="Empresa", obs=""):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+
+    forn_limpo = str(fornecedor).strip()
+    tipo_limpo = str(tipo).strip()
+
+    cursor.execute(
+        """
+        SELECT id FROM recorrencias
+        WHERE UPPER(fornecedor_padrao) = UPPER(?) AND UPPER(tipo_recorrencia) = UPPER(?)
+    """,
+        (forn_limpo, tipo_limpo),
+    )
+    existente = cursor.fetchone()
+
+    if existente:
+        cursor.execute(
+            """
+            UPDATE recorrencias
+            SET valor_esperado = ?, comprador = ?, observacao = ?
+            WHERE id = ?
+        """,
+            (float(valor), comprador, obs, existente[0]),
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO recorrencias (tipo_recorrencia, fornecedor_padrao, valor_esperado, comprador, observacao)
+            VALUES (?, ?, ?, ?, ?)
+        """,
+            (tipo_limpo, forn_limpo, float(valor), comprador, obs),
+        )
+
+    conn.commit()
+    conn.close()
+
+
+def listar_recorrencias():
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, tipo_recorrencia, fornecedor_padrao, valor_esperado, comprador, observacao
+        FROM recorrencias
+        ORDER BY id ASC
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def excluir_recorrencia(recorrencia_id):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM recorrencias WHERE id = ?", (int(recorrencia_id),))
+    conn.commit()
+    conn.close()
+
+
+# ==========================================================
+# FUNÇÕES DE CONFRONTO DE RELATÓRIO (CHB / ERP)
+# ==========================================================
+def salvar_confronto(vencimento, resultado_lista):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    agora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    res_json = json.dumps(resultado_lista, ensure_ascii=False)
+
+    cursor.execute(
+        """
+        INSERT INTO confrontos (vencimento, data_salvamento, resultado_json)
+        VALUES (?, ?, ?)
+        ON CONFLICT(vencimento) DO UPDATE SET
+            data_salvamento = excluded.data_salvamento,
+            resultado_json = excluded.resultado_json
+    """,
+        (str(vencimento).strip(), agora, res_json),
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def carregar_confronto(vencimento):
+    init_db()
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT data_salvamento, resultado_json FROM confrontos WHERE vencimento = ?",
+        (str(vencimento).strip(),),
+    )
+    row = cursor.fetchone()
+    conn.close()
+
+    if row and row[1]:
+        try:
+            return row[0], json.loads(row[1])
+        except Exception:
+            return row[0], []
+    return None, None
