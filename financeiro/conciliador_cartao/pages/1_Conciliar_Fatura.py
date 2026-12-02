@@ -868,11 +868,31 @@ if lancamentos:
                     idx_pad = (
                         opcoes_m.index(tipo_atual) if tipo_atual in opcoes_m else 0
                     )
+                    chave_manual = f"manual_{vencimento}_{v_ui}_{idx}"
+
+                    def ao_mudar_conciliacao_manual(i_item=idx, k_man=chave_manual):
+                        nova_acao = st.session_state.get(k_man, "Pendente")
+                        if nova_acao == "Pendente":
+                            lancamentos[i_item]["status"] = "PENDENTE"
+                            lancamentos[i_item]["tipo"] = ""
+                            lancamentos[i_item]["recorrente_salvo"] = False
+                        else:
+                            lancamentos[i_item]["status"] = "CONCILIADO"
+                            lancamentos[i_item]["tipo"] = nova_acao
+                        # Persiste imediatamente o rascunho no SQLite para não perder no F5
+                        database.salvar_fatura(
+                            st.session_state.get("fatura_atual") or "Fatura",
+                            vencimento,
+                            valor_total,
+                            lancamentos,
+                        )
+
                     acao = st.selectbox(
                         "Ação",
                         opcoes_m,
                         index=idx_pad,
-                        key=f"manual_{vencimento}_{v_ui}_{idx}",
+                        key=chave_manual,
+                        on_change=ao_mudar_conciliacao_manual,
                         label_visibility="collapsed",
                     )
 
@@ -880,29 +900,37 @@ if lancamentos:
                         item["status"] = "CONCILIADO"
                         item["tipo"] = acao
                         if not item.get("recorrente_salvo", False):
-                            salvar_rec = st.checkbox(
-                                f"💾 Salvar {acao}?",
-                                key=f"chk_{vencimento}_{v_ui}_{idx}",
-                            )
-                            if salvar_rec:
+                            chave_chk = f"chk_{vencimento}_{v_ui}_{idx}"
+
+                            def ao_marcar_recorrencia(
+                                i_item=idx, f_nome=forn_nome, tp=acao
+                            ):
+                                item_alvo = lancamentos[i_item]
+                                comp_salvar = item_alvo.get("comprador") or "Empresa"
                                 database.salvar_recorrencia(
-                                    tipo=acao,
-                                    fornecedor=forn_nome,
-                                    valor=item.get("valor", 0.0),
-                                    comprador=item.get("comprador", "Empresa"),
+                                    tipo=tp,
+                                    fornecedor=f_nome,
+                                    valor=float(item_alvo.get("valor") or 0.0),
+                                    comprador=comp_salvar,
                                     obs=f"Salvo da fatura de {vencimento}",
                                 )
-                                item["recorrente_salvo"] = True
+                                item_alvo["status"] = "CONCILIADO"
+                                item_alvo["tipo"] = tp
+                                item_alvo["recorrente_salvo"] = True
                                 database.salvar_fatura(
-                                    st.session_state["fatura_atual"] or "Fatura",
+                                    st.session_state.get("fatura_atual") or "Fatura",
                                     vencimento,
                                     valor_total,
                                     lancamentos,
                                 )
-                                st.success("Salvo com sucesso!")
-                                st.rerun()
+
+                            st.checkbox(
+                                f"💾 Salvar {acao}?",
+                                key=chave_chk,
+                                on_change=ao_marcar_recorrencia,
+                            )
                         else:
-                            st.caption("✔ Recorrência já registrada")
+                            st.caption("✔ Salvo em Assinaturas & Contratos")
                     elif acao != "Pendente":
                         item["status"] = "CONCILIADO"
                         item["tipo"] = acao

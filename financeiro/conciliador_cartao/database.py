@@ -85,33 +85,35 @@ def excluir_comprador(email):
 
 
 def salvar_recorrencia(tipo, fornecedor, valor, comprador, obs=""):
-    conn = sqlite3.connect(DB_FILE)
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    # Verifica se já não existe recorrência idêntica para não salvar repetido
+    # Evita duplicidade do mesmo fornecedor e valor
     cursor.execute(
-        """
-        SELECT id FROM recorrencias 
-        WHERE tipo_recorrencia = ? AND fornecedor_padrao = ? AND abs(valor_esperado - ?) < 0.05
-    """,
-        (tipo, fornecedor.strip(), valor),
+        "SELECT id FROM recorrencias WHERE UPPER(fornecedor) = UPPER(?) AND ABS(valor - ?) < 0.05",
+        (fornecedor.strip(), float(valor)),
     )
-    if not cursor.fetchone():
+    existente = cursor.fetchone()
+    if existente:
         cursor.execute(
-            """
-            INSERT INTO recorrencias (tipo_recorrencia, fornecedor_padrao, valor_esperado, comprador, observacao)
-            VALUES (?, ?, ?, ?, ?)
-        """,
-            (tipo, fornecedor.strip(), valor, comprador, obs),
+            "UPDATE recorrencias SET tipo = ?, comprador = ?, obs = ? WHERE id = ?",
+            (tipo, comprador, obs, existente[0]),
         )
-        conn.commit()
+    else:
+        cursor.execute(
+            "INSERT INTO recorrencias (tipo, fornecedor, valor, comprador, obs) VALUES (?, ?, ?, ?, ?)",
+            (tipo, fornecedor.strip(), float(valor), comprador, obs),
+        )
+    conn.commit()
     conn.close()
 
 
 def listar_recorrencias():
-    conn = sqlite3.connect(DB_FILE)
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, tipo_recorrencia, fornecedor_padrao, valor_esperado, comprador, observacao FROM recorrencias ORDER BY id ASC"
+        "SELECT id, tipo, fornecedor, valor, comprador, obs FROM recorrencias ORDER BY id DESC"
     )
     rows = cursor.fetchall()
     conn.close()
