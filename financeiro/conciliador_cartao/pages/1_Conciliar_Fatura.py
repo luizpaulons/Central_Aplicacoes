@@ -10,7 +10,6 @@ import database
 
 st.subheader("📑 Conciliar Fatura")
 
-# CSS leve para linhas de grade entre os lançamentos
 st.markdown(
     """
     <style>
@@ -76,6 +75,28 @@ def parse_data_ordenacao(data_str):
         return datetime.min
 
 
+def detectar_parcelamento(item):
+    forn_nome = str(item.get("fornecedor") or item.get("descricao", ""))
+    parc_info = item.get("parcela")
+    m_parc = re.search(
+        r"PARC(?:ELA)?\s*(\d{1,2})\s*/\s*(\d{1,2})", forn_nome, re.IGNORECASE
+    )
+    m_d = re.search(r"(?:AUTO)?(\d{1,2})D(\d{1,2})", forn_nome, re.IGNORECASE)
+
+    num_parcela = item.get("num_parcela", 1)
+    if not parc_info and m_parc:
+        num_parcela = int(m_parc.group(1))
+        parc_info = f"{int(m_parc.group(1)):02d}/{int(m_parc.group(2)):02d}"
+    elif not parc_info and m_d:
+        num_parcela = int(m_d.group(1))
+        parc_info = f"{int(m_d.group(1)):02d}/{int(m_d.group(2)):02d}"
+
+    eh_parcelado = bool(
+        parc_info or "PARC" in forn_nome.upper() or m_d or num_parcela >= 2
+    )
+    return eh_parcelado, num_parcela, parc_info
+
+
 def padronizar_anexos_fatura(vencimento_str, lista_lancamentos):
     prefixo = imap_reader.formatar_vencimento_aammdd(vencimento_str)
     if not prefixo:
@@ -131,11 +152,66 @@ mapa_compradores = {k.strip().lower(): v for k, v in mapa_compradores_raw.items(
 recorrencias_ativas = database.listar_recorrencias()
 
 
+def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
+    """
+    Para compras parceladas (parcela >= 2 ou em andamento), busca a consolidação
+    feita na fatura do mês anterior e aplica status, comprador, tipo e anexos.
+    """
+    for idx_it, it in enumerate(lista_lancs):
+        if str(it.get("status", "")).upper().strip() == "CONCILIADO":
+            continue
+
+        eh_parc, num_parc, _ = detectar_parcelamento(it)
+        if not eh_parc:
+            continue
+
+        forn_it = it.get("fornecedor") or it.get("descricao", "")
+        val_it = it.get("valor", 0.0)
+        dt_it = it.get("data_fatura", "")
+
+        hist = None
+        if hasattr(database, "buscar_historico_parcela_anterior"):
+            hist = database.buscar_historico_parcela_anterior(
+                forn_it, val_it, vencimento_ref, dt_it
+            )
+
+        if hist:
+            it["status"] = "CONCILIADO"
+            tipo_ant = hist.get("tipo") or "Parcela Consolidada"
+            it["tipo"] = (
+                tipo_ant if "Parcela" in tipo_ant else f"{tipo_ant} (Parcela Anterior)"
+            )
+            comp_ant = hist.get("comprador")
+            if comp_ant and comp_ant != "Não identificado":
+                it["comprador"] = comp_ant
+                st.session_state[f"comp_{idx_it}"] = comp_ant
+            if hist.get("email_remetente"):
+                it["email_remetente"] = hist["email_remetente"]
+            if hist.get("anexos_nf"):
+                it["anexos_nf"] = hist["anexos_nf"]
+                it["numeros_nf"] = hist.get("numeros_nf") or [
+                    imap_reader.extrair_numero_nf_pdf("", a) for a in hist["anexos_nf"]
+                ]
+            it["observacao"] = (
+                f"Consolidado conforme fatura de {hist['vencimento_origem']}"
+            )
+        elif num_parc >= 2:
+            # Fallback para busca legada pela Parcela 01
+            anexos_p1, comp_p1 = database.buscar_nf_parcela_1(forn_it)
+            if anexos_p1:
+                it["anexos_nf"] = anexos_p1
+                it["numeros_nf"] = [
+                    imap_reader.extrair_numero_nf_pdf("", a) for a in anexos_p1
+                ]
+                it["status"] = "CONCILIADO"
+                it["tipo"] = "Fiscal (Parcela Recorrente)"
+                if comp_p1 and comp_p1 != "Não identificado":
+                    it["comprador"] = comp_p1
+                    st.session_state[f"comp_{idx_it}"] = comp_p1
+                it["observacao"] = "NF vinculada da Parcela 01"
+
+
 def sincronizar_compradores_e_emails(lista_lancs):
-    """
-    Atualiza o comprador a partir do e-mail remetente salvo no item ou dos e-mails lidos na sessão,
-    e concilia compras Gerenciais ou Fiscais que já tenham dado match.
-    """
     for idx_it, it in enumerate(lista_lancs):
         rem_salvo = str(it.get("email_remetente", "")).strip().lower()
         if rem_salvo and rem_salvo in mapa_compradores:
@@ -184,49 +260,93 @@ def sincronizar_compradores_e_emails(lista_lancs):
                     it["observacao"] = f"Conciliado via e-mail (Gerencial){desc_extra}"
 
 
-# Carrega fatura recente do banco se a sessão estiver vazia
+def carregar_fatura_do_banco(venc_alvo, nome_arq_fallback=""):
+    status_db, dados_salvos = database.carregar_fatura(venc_alvo)
+    if not dados_salvos:
+        return False
+
+    faturas_cadastradas = database.listar_faturas()
+    info_fat = next((f for f in faturas_cadastradas if f[2] == venc_alvo), None)
+
+    st.session_state["fatura_atual"] = (
+        info_fat[1] if info_fat else (nome_arq_fallback or f"Fatura {venc_alvo}")
+    )
+    st.session_state["vencimento_atual"] = venc_alvo
+    st.session_state["valor_total_atual"] = (
+        info_fat[3] if info_fat else sum(x.get("valor", 0.0) for x in dados_salvos)
+    )
+    st.session_state["fatura_fechada"] = status_db == "FECHADA"
+    st.session_state["emails_processados"] = []
+
+    ano_fat = venc_alvo.split("/")[2] if "/" in venc_alvo else "2026"
+    for it in dados_salvos:
+        if "fornecedor" not in it:
+            it["fornecedor"] = it.get("descricao", "")
+        if "comprador" not in it:
+            it["comprador"] = "Não identificado"
+        if "anexos_nf" not in it:
+            it["anexos_nf"] = [it["anexo_nf"]] if it.get("anexo_nf") else []
+        dt = str(it.get("data_fatura", ""))
+        if len(dt) == 5 and "/" in dt:
+            it["data_fatura"] = f"{dt}/{ano_fat}"
+
+    if status_db != "FECHADA":
+        consolidar_parcelas_mes_anterior(venc_alvo, dados_salvos)
+    padronizar_anexos_fatura(venc_alvo, dados_salvos)
+    sincronizar_compradores_e_emails(dados_salvos)
+    st.session_state["lancamentos"] = dados_salvos
+    return True
+
+
+# Carrega fatura mais recente do banco se a sessão estiver vazia
 if not st.session_state["lancamentos"]:
     faturas_cadastradas = database.listar_faturas()
     if faturas_cadastradas:
-        fat_recente = faturas_cadastradas[0]
-        venc_rec = fat_recente[2]
-        status_db, dados_salvos = database.carregar_fatura(venc_rec)
-        if dados_salvos:
-            st.session_state["fatura_atual"] = fat_recente[1]
-            st.session_state["vencimento_atual"] = venc_rec
-            st.session_state["valor_total_atual"] = fat_recente[3]
-            st.session_state["fatura_fechada"] = status_db == "FECHADA"
+        carregar_fatura_do_banco(faturas_cadastradas[0][2], faturas_cadastradas[0][1])
 
-            ano_fat = venc_rec.split("/")[2] if "/" in venc_rec else "2026"
-            for it in dados_salvos:
-                if "fornecedor" not in it:
-                    it["fornecedor"] = it.get("descricao", "")
-                if "comprador" not in it:
-                    it["comprador"] = "Não identificado"
-                if "anexos_nf" not in it:
-                    it["anexos_nf"] = [it["anexo_nf"]] if it.get("anexo_nf") else []
-                dt = str(it.get("data_fatura", ""))
-                if len(dt) == 5 and "/" in dt:
-                    it["data_fatura"] = f"{dt}/{ano_fat}"
+# Barra Superior: 1. Upload | 2. Selecionar Vencimento Salvo | 3. Ler E-mails
+faturas_disponiveis = database.listar_faturas()
+opcoes_vencimentos = [f[2] for f in faturas_disponiveis]
+mapa_info_faturas = {f[2]: f"{f[2]} ({f[4]}) - {f[1]}" for f in faturas_disponiveis}
 
-            padronizar_anexos_fatura(venc_rec, dados_salvos)
-            sincronizar_compradores_e_emails(dados_salvos)
-            st.session_state["lancamentos"] = dados_salvos
-
-col1, col2 = st.columns([1, 1])
+col1, col2, col3 = st.columns([1.2, 1.1, 1.0])
 with col1:
-    uploaded_file = st.file_uploader(
-        "1. Faça o upload da fatura (.xlsx)", type=["xlsx"]
-    )
-with col2:
-    st.write("2. Leitura dos E-mails Corporativos")
-    ler_emails = st.button("📥 Buscar E-mails da Pasta 'Cartao de credito'")
+    uploaded_file = st.file_uploader("1. Importar nova fatura (.xlsx)", type=["xlsx"])
 
+with col2:
+    st.write("2. Consultar Fatura por Vencimento")
+    if opcoes_vencimentos:
+        venc_atual_sessao = st.session_state.get("vencimento_atual", "")
+        idx_venc = (
+            opcoes_vencimentos.index(venc_atual_sessao)
+            if venc_atual_sessao in opcoes_vencimentos
+            else 0
+        )
+        venc_escolhido = st.selectbox(
+            "Selecione o vencimento:",
+            options=opcoes_vencimentos,
+            index=idx_venc,
+            format_func=lambda v: mapa_info_faturas.get(v, v),
+            key="sel_vencimento_consulta",
+            label_visibility="collapsed",
+        )
+        if st.button("📂 Carregar Vencimento", width="stretch"):
+            if carregar_fatura_do_banco(venc_escolhido):
+                st.rerun()
+    else:
+        st.caption("Nenhuma fatura salva no banco.")
+
+with col3:
+    st.write("3. Leitura dos E-mails Corporativos")
+    ler_emails = st.button(
+        "📥 Buscar E-mails da Pasta 'Cartao de credito'", width="stretch"
+    )
+
+# Processa novo upload de planilha .xlsx
 if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
     file_bytes = uploaded_file.getvalue()
     resultado_parser = fatura_parser.processar_fatura_xlsx(io.BytesIO(file_bytes))
 
-    # Trata tanto o retorno de 4 itens (novo parser) quanto o de 3 itens (legado)
     if isinstance(resultado_parser, tuple) and len(resultado_parser) == 4:
         sucesso_parser, resp_venc, valor_total, lancs = resultado_parser
         vencimento = resp_venc if sucesso_parser else None
@@ -248,40 +368,15 @@ if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
         st.session_state["valor_total_atual"] = valor_total
         st.session_state["emails_processados"] = []
 
-        status_db, dados_salvos = database.carregar_fatura(vencimento)
-        if dados_salvos:
-            ano_fat = vencimento.split("/")[2] if "/" in vencimento else "2026"
-            for it in dados_salvos:
-                if "fornecedor" not in it:
-                    it["fornecedor"] = it.get("descricao", "")
-                if "comprador" not in it:
-                    it["comprador"] = "Não identificado"
-                if "anexos_nf" not in it:
-                    it["anexos_nf"] = [it["anexo_nf"]] if it.get("anexo_nf") else []
-                dt = str(it.get("data_fatura", ""))
-                if len(dt) == 5 and "/" in dt:
-                    it["data_fatura"] = f"{dt}/{ano_fat}"
-            padronizar_anexos_fatura(vencimento, dados_salvos)
-            sincronizar_compradores_e_emails(dados_salvos)
-            st.session_state["lancamentos"] = dados_salvos
-            st.session_state["fatura_fechada"] = status_db == "FECHADA"
-        else:
+        if not carregar_fatura_do_banco(vencimento, uploaded_file.name):
             for it in lancs:
                 if "fornecedor" not in it:
                     it["fornecedor"] = it.get("descricao", "")
-                if it.get("num_parcela", 1) >= 2:
-                    anexos_p1, comp_p1 = database.buscar_nf_parcela_1(it["fornecedor"])
-                    if anexos_p1:
-                        it["anexos_nf"] = anexos_p1
-                        it["numeros_nf"] = [
-                            imap_reader.extrair_numero_nf_pdf("", a) for a in anexos_p1
-                        ]
-                        it["status"] = "CONCILIADO"
-                        it["tipo"] = "Fiscal (Parcela Recorrente)"
-                        if comp_p1 and comp_p1 != "Não identificado":
-                            it["comprador"] = comp_p1
-                        it["observacao"] = "NF vinculada da Parcela 01"
 
+            # 1. Consolida compras parceladas com base na fatura do mês anterior
+            consolidar_parcelas_mes_anterior(vencimento, lancs)
+
+            # 2. Valida assinaturas e contratos recorrentes
             for it in lancs:
                 if it.get("status") == "CONCILIADO":
                     continue
@@ -317,8 +412,9 @@ lancamentos = st.session_state["lancamentos"]
 fatura_fechada = st.session_state.get("fatura_fechada", False)
 
 if lancamentos:
+    status_cabecalho = "🔒 FECHADA" if fatura_fechada else "📝 EM CONCILIAÇÃO"
     st.info(
-        f"**Fatura:** {st.session_state.get('fatura_atual', '')} | **Vencimento:** {vencimento} | **Valor Total:** R$ {valor_total:,.2f}"
+        f"**Fatura:** {st.session_state.get('fatura_atual', '')} | **Vencimento:** {vencimento} | **Valor Total:** R$ {valor_total:,.2f} | **Situação:** {status_cabecalho}"
     )
 
     if ler_emails and not fatura_fechada:
@@ -352,7 +448,7 @@ if lancamentos:
                     tipo_email = email_compra.get("tipo", "Fiscal")
                     desc_compra = email_compra.get("descricao_compra", "")
 
-                    # 1. Verifica se já existe vínculo prévio pelo anexo PDF
+                    # 1. Verifica vínculo prévio por anexo PDF
                     vinculo_anterior = False
                     if anexos_email:
                         for idx_it, it in enumerate(lancamentos):
@@ -373,7 +469,7 @@ if lancamentos:
                     if vinculo_anterior:
                         continue
 
-                    # 2. Match por valor e proximidade de data (aplica-se a Fiscal e Gerencial)
+                    # 2. Match por valor e data (Fiscal e Gerencial)
                     candidatos = []
                     for idx_it, it in enumerate(lancamentos):
                         if idx_it in itens_usados:
@@ -455,7 +551,7 @@ if lancamentos:
                     f"{len(res)} e-mails do vencimento {vencimento} processados."
                 )
 
-    # Detalhes dos E-mails Lidos (somente do vencimento da fatura importada)
+    # Detalhes dos E-mails Lidos
     if st.session_state["emails_processados"]:
         tot_e = len(st.session_state["emails_processados"])
         vinc_e = sum(
@@ -499,19 +595,7 @@ if lancamentos:
         if str(x.get("status", "")).upper().strip() == "CONCILIADO"
     )
     pendentes_count = total_itens - conciliados_count
-    parcelados_count = sum(
-        1
-        for x in lancamentos
-        if x.get("parcela")
-        or "PARC" in str(x.get("fornecedor") or x.get("descricao", "")).upper()
-        or bool(
-            re.search(
-                r"(?:AUTO)?\d{1,2}D\d{1,2}",
-                str(x.get("fornecedor") or x.get("descricao", "")),
-                re.IGNORECASE,
-            )
-        )
-    )
+    parcelados_count = sum(1 for x in lancamentos if detectar_parcelamento(x)[0])
 
     col_f, col_ord = st.columns([1.8, 1])
     with col_f:
@@ -567,7 +651,6 @@ if lancamentos:
             ).lower()
         )
 
-    # Cabeçalho da Grid redimensionado para não quebrar o Status
     h1, h2, h3, h4, h5, h6, h7, h8 = st.columns(
         [1.0, 2.5, 1.2, 1.8, 1.3, 1.1, 1.8, 1.5]
     )
@@ -599,11 +682,7 @@ if lancamentos:
         item = lancamentos[idx]
         status_item = str(item.get("status", "PENDENTE")).upper().strip()
         forn_nome = item.get("fornecedor") or item.get("descricao", "")
-        parc_info = item.get("parcela")
-        tem_d_parc = bool(
-            re.search(r"(?:AUTO)?\d{1,2}D\d{1,2}", forn_nome, re.IGNORECASE)
-        )
-        eh_parcelado = bool(parc_info or "PARC" in forn_nome.upper() or tem_d_parc)
+        eh_parcelado, _, parc_info = detectar_parcelamento(item)
 
         if filtro_sel == "PENDENTES" and status_item != "PENDENTE":
             continue
@@ -691,6 +770,9 @@ if lancamentos:
                     and tipo_atual in ["Gerencial", "Aprovação Gerencial"]
                     and bool(item.get("email_remetente"))
                 )
+                consolidado_mes_anterior = (
+                    status_item == "CONCILIADO" and "Parcela Anterior" in tipo_atual
+                )
 
                 if fatura_fechada:
                     st.caption(f"🔒 {tipo_atual or 'Consolidado'}")
@@ -698,6 +780,10 @@ if lancamentos:
                     st.caption("✔ Automático (NF)")
                 elif veio_de_email_gerencial:
                     st.caption("✔ Automático (Gerencial)")
+                    if item.get("observacao"):
+                        st.caption(item["observacao"])
+                elif consolidado_mes_anterior:
+                    st.caption(f"✔ {tipo_atual}")
                     if item.get("observacao"):
                         st.caption(item["observacao"])
                 else:
@@ -809,5 +895,5 @@ if lancamentos:
                     st.rerun()
 else:
     st.info(
-        "Nenhuma fatura carregada. Faça o upload do arquivo .xlsx acima para visualizar os lançamentos."
+        "Nenhuma fatura carregada. Faça o upload do arquivo .xlsx acima ou selecione um vencimento salvo."
     )
