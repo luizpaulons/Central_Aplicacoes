@@ -327,7 +327,6 @@ def aplicar_regras_iniciais_nova_fatura(vencimento, lancs):
     normalizar_itens_lancamentos(lancs)
     consolidar_parcelas_mes_anterior(vencimento, lancs)
 
-    # Controla IDs de recorrências já consumidas nesta fatura (suporta 2+ assinaturas iguais no mesmo mês)
     recorrencias_usadas = set()
 
     for it in lancs:
@@ -335,7 +334,6 @@ def aplicar_regras_iniciais_nova_fatura(vencimento, lancs):
             continue
         nome_forn = it.get("fornecedor", it.get("descricao", "")).upper()
 
-        # Primeiro busca match exato de fornecedor + valor
         rec_encontrada = None
         for rec in recorrencias_ativas:
             rec_id, rec_tipo, rec_forn, rec_val, rec_comp = (
@@ -351,7 +349,6 @@ def aplicar_regras_iniciais_nova_fatura(vencimento, lancs):
                 rec_encontrada = rec
                 break
 
-        # Se não achou com valor igual, verifica se o fornecedor existe com valor divergente
         if not rec_encontrada:
             for rec in recorrencias_ativas:
                 rec_id, rec_tipo, rec_forn, rec_val, rec_comp = (
@@ -736,7 +733,7 @@ if lancamentos:
             df_em = pd.DataFrame(dados_tabela_email).set_index("Nº")
             st.dataframe(df_em, width="stretch")
 
-    # Controles de Filtros e Ordenação (com index explícito para nunca desmarcar o radio)
+    # Controles de Filtros e Ordenação (com chave dinâmica para preservar o filtro ativo)
     st.markdown("### Lançamentos da Fatura")
     total_itens = len(lancamentos)
     conciliados_count = sum(
@@ -752,6 +749,11 @@ if lancamentos:
     if filtro_atual_seguro not in opcoes_filtro:
         filtro_atual_seguro = "TODOS"
         st.session_state["filtro_ativo"] = "TODOS"
+
+    chave_radio = f"radio_filtro_{total_itens}_{pendentes_count}_{conciliados_count}"
+
+    def ao_mudar_filtro():
+        st.session_state["filtro_ativo"] = st.session_state[chave_radio]
 
     col_f, col_ord = st.columns([1.8, 1])
     with col_f:
@@ -772,7 +774,8 @@ if lancamentos:
                     )
                 )
             ),
-            key="filtro_ativo",
+            key=chave_radio,
+            on_change=ao_mudar_filtro,
             horizontal=True,
         )
     with col_ord:
@@ -834,7 +837,6 @@ if lancamentos:
     def ao_mudar_comprador(idx_alterado, chave_widget):
         novo_comp = st.session_state[chave_widget]
         lancamentos[idx_alterado]["comprador"] = novo_comp
-        # Se já estiver marcado como Assinatura/Contrato, atualiza também o comprador na recorrência
         if lancamentos[idx_alterado].get("tipo") in ["Assinatura", "Contrato"]:
             forn_r = lancamentos[idx_alterado].get("fornecedor") or lancamentos[
                 idx_alterado
@@ -870,7 +872,6 @@ if lancamentos:
             comp_rec = item_alvo.get("comprador") or "Empresa"
             val_rec = float(item_alvo.get("valor") or 0.0)
 
-            # Grava imediatamente na tabela Assinaturas & Contratos antes de qualquer filtro ocultar o item
             database.salvar_recorrencia(
                 tipo=nova_acao,
                 fornecedor=forn_rec,
@@ -1021,7 +1022,7 @@ if lancamentos:
                     )
 
                     if acao in ["Assinatura", "Contrato"]:
-                        st.caption(f"✔ Salvo em Assinaturas & Contratos")
+                        st.caption("✔ Salvo em Assinaturas & Contratos")
 
             # 8. Status + Badge Parcelado abaixo
             with c8:
