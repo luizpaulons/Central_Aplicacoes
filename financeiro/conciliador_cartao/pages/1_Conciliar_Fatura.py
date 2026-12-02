@@ -40,6 +40,12 @@ if "valor_total_atual" not in st.session_state:
     st.session_state["valor_total_atual"] = 0.0
 
 
+def limpar_widgets_sessao():
+    for k in list(st.session_state.keys()):
+        if k.startswith("comp_") or k.startswith("manual_") or k.startswith("chk_"):
+            del st.session_state[k]
+
+
 def calcular_proximidade_datas(data_compra_str, data_fatura_str):
     if not data_compra_str or not data_fatura_str:
         return 50
@@ -124,8 +130,17 @@ def padronizar_anexos_fatura(vencimento_str, lista_lancamentos):
             )
 
             if num_nf and num_nf != "-":
+                num_str = str(num_nf).strip()
+                if (
+                    prefixo
+                    and num_str.startswith(prefixo)
+                    and len(num_str) > len(prefixo)
+                ):
+                    num_str = num_str[len(prefixo) :]
+                num_final = num_str.lstrip("0") or "0"
+
                 tipo_tag = "NFSe" if eh_servico else "NF"
-                novo_nome = f"{prefixo}-{tipo_tag}{num_nf}.pdf"
+                novo_nome = f"{prefixo}-{tipo_tag}{num_final}.pdf"
                 caminho_novo = os.path.join(imap_reader.NOTAS_DIR, novo_nome)
 
                 if os.path.exists(caminho_orig) and caminho_orig != caminho_novo:
@@ -138,7 +153,7 @@ def padronizar_anexos_fatura(vencimento_str, lista_lancamentos):
                     novos_anexos.append(
                         novo_nome if os.path.exists(caminho_novo) else nome_arq
                     )
-                novos_numeros.append(num_nf)
+                novos_numeros.append(num_final)
             else:
                 novos_anexos.append(nome_arq)
                 novos_numeros.append(num_nf)
@@ -148,14 +163,30 @@ def padronizar_anexos_fatura(vencimento_str, lista_lancamentos):
 
 
 mapa_compradores_raw = database.listar_compradores()
-mapa_compradores = {k.strip().lower(): v for k, v in mapa_compradores_raw.items()}
+mapa_compradores = {
+    k.strip().lower(): v.strip() for k, v in mapa_compradores_raw.items() if k and v
+}
 recorrencias_ativas = database.listar_recorrencias()
+
+
+def normalizar_itens_lancamentos(lista_lancs):
+    """Garante que nenhum item fique com comprador None ou vazio (evitando cair no índice 0 do selectbox)."""
+    for it in lista_lancs:
+        if "fornecedor" not in it or not it["fornecedor"]:
+            it["fornecedor"] = it.get("descricao", "")
+        comp = str(it.get("comprador") or "").strip()
+        if not comp or comp.lower() in ["none", "nan", "null"]:
+            it["comprador"] = "Não identificado"
+        if "anexos_nf" not in it or it["anexos_nf"] is None:
+            it["anexos_nf"] = [it["anexo_nf"]] if it.get("anexo_nf") else []
+        if "numeros_nf" not in it or it["numeros_nf"] is None:
+            it["numeros_nf"] = []
 
 
 def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
     """
-    Para compras parceladas (parcela >= 2 ou em andamento), busca a consolidação
-    feita na fatura do mês anterior e aplica status, comprador, tipo e anexos.
+    Para compras parceladas em andamento, busca a consolidação feita na fatura
+    do mês anterior e herda status, comprador, tipo e anexos.
     """
     for idx_it, it in enumerate(lista_lancs):
         if str(it.get("status", "")).upper().strip() == "CONCILIADO":
@@ -181,7 +212,7 @@ def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
             it["tipo"] = (
                 tipo_ant if "Parcela" in tipo_ant else f"{tipo_ant} (Parcela Anterior)"
             )
-            comp_ant = hist.get("comprador")
+            comp_ant = str(hist.get("comprador") or "").strip()
             if comp_ant and comp_ant != "Não identificado":
                 it["comprador"] = comp_ant
                 st.session_state[f"comp_{idx_it}"] = comp_ant
@@ -196,7 +227,6 @@ def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
                 f"Consolidado conforme fatura de {hist['vencimento_origem']}"
             )
         elif num_parc >= 2:
-            # Fallback para busca legada pela Parcela 01
             anexos_p1, comp_p1 = database.buscar_nf_parcela_1(forn_it)
             if anexos_p1:
                 it["anexos_nf"] = anexos_p1
@@ -212,8 +242,11 @@ def consolidar_parcelas_mes_anterior(vencimento_ref, lista_lancs):
 
 
 def sincronizar_compradores_e_emails(lista_lancs):
+    normalizar_itens_lancamentos(lista_lancs)
+
+    # Atualiza comprador somente nos itens que já têm email_remetente gravado
     for idx_it, it in enumerate(lista_lancs):
-        rem_salvo = str(it.get("email_remetente", "")).strip().lower()
+        rem_salvo = str(it.get("email_remetente") or "").strip().lower()
         if rem_salvo and rem_salvo in mapa_compradores:
             nome_c = mapa_compradores[rem_salvo]
             if it.get("comprador") in [None, "", "Não identificado"]:
@@ -224,11 +257,15 @@ def sincronizar_compradores_e_emails(lista_lancs):
         return
 
     for e in st.session_state["emails_processados"]:
-        rem_email = str(e.get("remetente", "")).strip().lower()
+        rem_email = str(e.get("remetente") or "").strip().lower()
         nome_comp = mapa_compradores.get(rem_email)
         anexos_email = e.get("anexos_nf", [])
-        v_pago = e.get("valor_pago", 0.0)
-        tipo_email = e.get("tipo", "Fiscal")
+        v_pago = float(e.get("valor_pago") or 0.0)
+        tipo_email = str(e.get("tipo") or "Fiscal").strip().capitalize()
+        data_compra_e = str(e.get("data_compra") or "").strip()
+
+        if v_pago <= 0.0 and not anexos_email:
+            continue
 
         for idx_it, it in enumerate(lista_lancs):
             anexos_it = it.get("anexos_nf", [])
@@ -238,18 +275,29 @@ def sincronizar_compradores_e_emails(lista_lancs):
                 else False
             )
 
-            val_it = it.get("valor", 0.0)
+            val_it = float(it.get("valor") or 0.0)
             match_valor = abs(val_it - v_pago) < 0.05
             if not match_valor and e.get("parcelas", 1) > 1:
                 match_valor = abs(val_it - (v_pago / e["parcelas"])) < 0.08
 
-            if match_anexo or match_valor:
+            # Se não tem anexo (ex: Gerencial), exige também proximidade de data para não vincular valor igual de outro dia
+            if match_anexo:
+                deu_match = True
+            elif match_valor:
+                diff = calcular_proximidade_datas(
+                    data_compra_e, it.get("data_fatura", "")
+                )
+                deu_match = (diff <= 5) if data_compra_e else True
+            else:
+                deu_match = False
+
+            if deu_match:
                 if nome_comp and it.get("comprador") in [None, "", "Não identificado"]:
                     it["comprador"] = nome_comp
                     st.session_state[f"comp_{idx_it}"] = nome_comp
                 if not it.get("email_remetente") and rem_email:
                     it["email_remetente"] = rem_email
-                if tipo_email == "Gerencial" and it.get("status") != "CONCILIADO":
+                if tipo_email == "Gerencial":
                     it["status"] = "CONCILIADO"
                     it["tipo"] = "Aprovação Gerencial"
                     desc_extra = (
@@ -265,6 +313,7 @@ def carregar_fatura_do_banco(venc_alvo, nome_arq_fallback=""):
     if not dados_salvos:
         return False
 
+    limpar_widgets_sessao()
     faturas_cadastradas = database.listar_faturas()
     info_fat = next((f for f in faturas_cadastradas if f[2] == venc_alvo), None)
 
@@ -280,16 +329,11 @@ def carregar_fatura_do_banco(venc_alvo, nome_arq_fallback=""):
 
     ano_fat = venc_alvo.split("/")[2] if "/" in venc_alvo else "2026"
     for it in dados_salvos:
-        if "fornecedor" not in it:
-            it["fornecedor"] = it.get("descricao", "")
-        if "comprador" not in it:
-            it["comprador"] = "Não identificado"
-        if "anexos_nf" not in it:
-            it["anexos_nf"] = [it["anexo_nf"]] if it.get("anexo_nf") else []
         dt = str(it.get("data_fatura", ""))
         if len(dt) == 5 and "/" in dt:
             it["data_fatura"] = f"{dt}/{ano_fat}"
 
+    normalizar_itens_lancamentos(dados_salvos)
     if status_db != "FECHADA":
         consolidar_parcelas_mes_anterior(venc_alvo, dados_salvos)
     padronizar_anexos_fatura(venc_alvo, dados_salvos)
@@ -362,6 +406,7 @@ if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
     if not sucesso_parser or not vencimento or not lancs:
         st.error(f"❌ {msg_erro_parser}")
     else:
+        limpar_widgets_sessao()
         st.session_state["fatura_atual"] = uploaded_file.name
         st.session_state["fatura_bytes"] = file_bytes
         st.session_state["vencimento_atual"] = vencimento
@@ -369,9 +414,7 @@ if uploaded_file and (st.session_state["fatura_atual"] != uploaded_file.name):
         st.session_state["emails_processados"] = []
 
         if not carregar_fatura_do_banco(vencimento, uploaded_file.name):
-            for it in lancs:
-                if "fornecedor" not in it:
-                    it["fornecedor"] = it.get("descricao", "")
+            normalizar_itens_lancamentos(lancs)
 
             # 1. Consolida compras parceladas com base na fatura do mês anterior
             consolidar_parcelas_mes_anterior(vencimento, lancs)
@@ -412,6 +455,7 @@ lancamentos = st.session_state["lancamentos"]
 fatura_fechada = st.session_state.get("fatura_fechada", False)
 
 if lancamentos:
+    normalizar_itens_lancamentos(lancamentos)
     status_cabecalho = "🔒 FECHADA" if fatura_fechada else "📝 EM CONCILIAÇÃO"
     st.info(
         f"**Fatura:** {st.session_state.get('fatura_atual', '')} | **Vencimento:** {vencimento} | **Valor Total:** R$ {valor_total:,.2f} | **Situação:** {status_cabecalho}"
@@ -439,16 +483,22 @@ if lancamentos:
                 itens_usados = set()
 
                 for email_compra in st.session_state["emails_processados"]:
-                    valor_pago = email_compra["valor_pago"]
-                    email_rem = email_compra.get("remetente", "").lower().strip()
+                    valor_pago = float(email_compra.get("valor_pago") or 0.0)
+                    email_rem = str(email_compra.get("remetente") or "").lower().strip()
                     nome_comp = mapa_compradores.get(email_rem, "Não identificado")
-                    data_compra_email = email_compra.get("data_compra", "")
+                    data_compra_email = str(
+                        email_compra.get("data_compra") or ""
+                    ).strip()
                     anexos_email = email_compra.get("anexos_nf", [])
                     numeros_nf_email = email_compra.get("numeros_nf", [])
-                    tipo_email = email_compra.get("tipo", "Fiscal")
-                    desc_compra = email_compra.get("descricao_compra", "")
+                    tipo_email = (
+                        str(email_compra.get("tipo") or "Fiscal").strip().capitalize()
+                    )
+                    desc_compra = str(
+                        email_compra.get("descricao_compra") or ""
+                    ).strip()
 
-                    # 1. Verifica vínculo prévio por anexo PDF
+                    # 1. Verifica vínculo prévio por anexo PDF (apenas quando o e-mail possui anexo)
                     vinculo_anterior = False
                     if anexos_email:
                         for idx_it, it in enumerate(lancamentos):
@@ -458,6 +508,7 @@ if lancamentos:
                             if any(a in anexos_it for a in anexos_email):
                                 email_compra["vinculado"] = True
                                 it["status"] = "CONCILIADO"
+                                it["tipo"] = "Fiscal"
                                 it["email_remetente"] = email_rem
                                 if nome_comp != "Não identificado":
                                     it["comprador"] = nome_comp
@@ -469,18 +520,18 @@ if lancamentos:
                     if vinculo_anterior:
                         continue
 
-                    # 2. Match por valor e data (Fiscal e Gerencial)
+                    # 2. Match por valor e data (vale para Fiscal e Gerencial)
                     candidatos = []
                     for idx_it, it in enumerate(lancamentos):
                         if idx_it in itens_usados:
                             continue
 
-                        valor_item = it.get("valor", 0.0)
+                        valor_item = float(it.get("valor") or 0.0)
                         match_valor = False
 
                         if abs(valor_item - valor_pago) < 0.05:
                             match_valor = True
-                        elif email_compra["parcelas"] > 1:
+                        elif email_compra.get("parcelas", 1) > 1:
                             val_div = valor_pago / email_compra["parcelas"]
                             if abs(valor_item - val_div) < 0.08:
                                 match_valor = True
@@ -495,10 +546,10 @@ if lancamentos:
                             prio_parc = (
                                 0
                                 if (
-                                    email_compra["parcelas"] > 1
+                                    email_compra.get("parcelas", 1) > 1
                                     and (
                                         "PARC" in forn_it
-                                        or re.search(r"\d{2}D\d{2}", forn_it)
+                                        or re.search(r"\d{1,2}D\d{1,2}", forn_it)
                                     )
                                 )
                                 else 10
@@ -536,7 +587,7 @@ if lancamentos:
                         email_compra["vinculado"] = True
                         itens_usados.add(idx_esc)
                     else:
-                        if email_compra["parcelas"] > 1:
+                        if email_compra.get("parcelas", 1) > 1:
                             val_calc = valor_pago / email_compra["parcelas"]
                             email_compra["motivo_falha"] = (
                                 f"Parcela (~R$ {val_calc:,.2f}) não encontrada na fatura"
@@ -664,14 +715,13 @@ if lancamentos:
     h8.markdown("**Status**")
     st.divider()
 
-    lista_opcoes_compradores = sorted(
-        list(
-            set(
-                list(mapa_compradores.values())
-                + ["Não identificado", "Terceiros", "Empresa"]
-            )
-        )
+    # Garante "Não identificado" SEMPRE na posição 0 como padrão
+    nomes_cadastrados = sorted(
+        list(set(list(mapa_compradores.values()) + ["Terceiros", "Empresa"]))
     )
+    lista_opcoes_compradores = ["Não identificado"] + [
+        n for n in nomes_cadastrados if n != "Não identificado"
+    ]
 
     def atualizar_comprador(idx_alterado):
         lancamentos[idx_alterado]["comprador"] = st.session_state[
@@ -705,9 +755,13 @@ if lancamentos:
             # 3. Valor
             c3.write(f"R$ {item.get('valor', 0.0):,.2f}")
 
-            # 4. Comprador
+            # 4. Comprador ("Não identificado" sempre no índice 0)
             with c4:
-                comp_atual = item.get("comprador", "Não identificado")
+                comp_atual = str(item.get("comprador") or "Não identificado").strip()
+                if not comp_atual or comp_atual.lower() == "none":
+                    comp_atual = "Não identificado"
+                    item["comprador"] = comp_atual
+
                 if (
                     f"comp_{idx}" in st.session_state
                     and comp_atual != "Não identificado"
@@ -732,7 +786,7 @@ if lancamentos:
 
             # 5. Anexos
             anexos = item.get("anexos_nf", [])
-            tipo_atual = item.get("tipo", "")
+            tipo_atual = str(item.get("tipo") or "").strip()
             with c5:
                 if anexos:
                     for id_a, n_arq in enumerate(anexos):
