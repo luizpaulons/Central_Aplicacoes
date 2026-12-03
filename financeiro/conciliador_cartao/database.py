@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import json
 import re
@@ -5,8 +6,11 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_FILE = str(BASE_DIR / "conciliacao.db")
-DB_PATH = DB_FILE  # Alias de compatibilidade
+DATA_DIR = Path(os.getenv("CONCILIADOR_DATA_DIR", BASE_DIR))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DB_FILE = str(DATA_DIR / "conciliacao.db")
+DB_PATH = DB_FILE
 
 
 def conectar():
