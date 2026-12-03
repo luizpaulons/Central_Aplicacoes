@@ -16,3 +16,4 @@ services:
       - DB_PASSWORD=${DB_PASS}
     volumes:
       - /opt/pcp_dados:/opt/pcp_dados
+      - /opt/financeiro_dados:/opt/financeiro_dados
