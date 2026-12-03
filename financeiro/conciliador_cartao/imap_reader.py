@@ -18,8 +18,30 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-NOTAS_DIR = str(BASE_DIR / "notas_fiscais")
+DATA_DIR = Path(os.getenv("CONCILIADOR_DATA_DIR", BASE_DIR))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+NOTAS_DIR = str(DATA_DIR / "notas_fiscais")
 os.makedirs(NOTAS_DIR, exist_ok=True)
+
+FATURAS_DIR = str(DATA_DIR / "faturas")
+os.makedirs(FATURAS_DIR, exist_ok=True)
+
+
+def formatar_vencimento_aaaammdd(data_vencimento_str):
+    """
+    Converte datas do tipo DD/MM/AAAA para AAAAMMDD.
+    Ex: 05/11/2026 -> 20261105
+    """
+    if not data_vencimento_str:
+        return ""
+    partes = str(data_vencimento_str).strip().split("/")
+    if len(partes) == 3:
+        dia, mes, ano = partes[0].zfill(2), partes[1].zfill(2), partes[2].strip()
+        if len(ano) == 2:
+            ano = f"20{ano}"
+        return f"{ano}{mes}{dia}"
+    return ""
 
 
 def obter_configuracoes_env():

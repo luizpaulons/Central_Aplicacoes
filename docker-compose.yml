@@ -14,6 +14,7 @@ services:
       - DB_NAME=${DB_NAME:-CHB}
       - DB_USER=${DB_USER}
       - DB_PASSWORD=${DB_PASS}
+      - CONCILIADOR_DATA_DIR=/opt/financeiro_dados
     volumes:
       - /opt/pcp_dados:/opt/pcp_dados
       - /opt/financeiro_dados:/opt/financeiro_dados
