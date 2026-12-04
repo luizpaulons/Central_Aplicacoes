@@ -96,9 +96,7 @@ def buscar_dados_banco(codigos: list[str]) -> pd.DataFrame:
         co13PCoMax, 
         co13PCoMin, 
         co13UlCus1, 
-        co13UlCus2,
-        co13UlCus3,
-        co13UlCus4
+        co13UlCus2
     FROM CO13T
     WHERE co13Emp06 = 1
       AND co13CodPro IN ({codigos_formatados})
@@ -123,8 +121,6 @@ def buscar_dados_banco(codigos: list[str]) -> pd.DataFrame:
             linha_dict["co13PCoMin"] = float(linha_dict.get("co13PCoMin") or 0.0)
             linha_dict["co13UlCus1"] = float(linha_dict.get("co13UlCus1") or 0.0)
             linha_dict["co13UlCus2"] = float(linha_dict.get("co13UlCus2") or 0.0)
-            linha_dict["co13UlCus3"] = float(linha_dict.get("co13UlCus3") or 0.0)
-            linha_dict["co13UlCus4"] = float(linha_dict.get("co13UlCus4") or 0.0)
             dados.append(linha_dict)
 
         df = pd.DataFrame(dados)
@@ -147,8 +143,6 @@ def buscar_dados_banco(codigos: list[str]) -> pd.DataFrame:
                 "co13PCoMin",
                 "co13UlCus1",
                 "co13UlCus2",
-                "co13UlCus3",
-                "co13UlCus4",
             ]
             df = df[cols_ordem]
         return df
@@ -182,7 +176,7 @@ def extrair_codigos_de_texto(texto: str) -> list[str]:
             codigos.append(match.group(1))
     if not codigos:
         codigos = re.findall(r"\b\d{5,8}\b", texto)
-    # dict.fromkeys preserva a ordem exata da inserção removendo duplicatas
+    # Preserva exatamente a ordem de digitação/importação removendo duplicidades
     return list(dict.fromkeys(codigos))
 
 
@@ -227,11 +221,8 @@ def montar_alteracoes(
     alt_min,
     alt_cus1,
     alt_cus2,
-    alt_cus3,
-    alt_cus4,
     sincronizar_precos,
     sincronizar_custos,
-    sincronizar_custos_sconv,
 ):
     updates_sql = []
     linhas_log = []
@@ -282,20 +273,6 @@ def montar_alteracoes(
             sets.append(f"co13UlCus2 = {row_fim['co13UlCus2']:.2f}")
             mudancas.append(
                 f"Último Valor Pago: De [{row_orig['co13UlCus2']:.2f}] Para [{row_fim['co13UlCus2']:.2f}]"
-            )
-
-        if alt_cus3 and float(row_fim["co13UlCus3"]) != float(row_orig["co13UlCus3"]):
-            sets.append(f"co13UlCus3 = {row_fim['co13UlCus3']:.2f}")
-            mudancas.append(
-                f"Último Custo s/ Conversão: De [{row_orig['co13UlCus3']:.2f}] Para [{row_fim['co13UlCus3']:.2f}]"
-            )
-
-        if (alt_cus4 or sincronizar_custos_sconv) and float(
-            row_fim["co13UlCus4"]
-        ) != float(row_orig["co13UlCus4"]):
-            sets.append(f"co13UlCus4 = {row_fim['co13UlCus4']:.2f}")
-            mudancas.append(
-                f"Último Valor Pago s/ Conversão: De [{row_orig['co13UlCus4']:.2f}] Para [{row_fim['co13UlCus4']:.2f}]"
             )
 
         if sets:
@@ -467,8 +444,7 @@ if codigos_finais:
     order_by_select = gerar_clausula_order_by(codigos_finais)
 
     sql_select = (
-        "SELECT co13CodPro, co13descri, co13Bloq, co13PCoMax, co13PCoMin, "
-        "co13UlCus1, co13UlCus2, co13UlCus3, co13UlCus4\n"
+        "SELECT co13CodPro, co13descri, co13Bloq, co13PCoMax, co13PCoMin, co13UlCus1, co13UlCus2\n"
         f"FROM CO13T\nWHERE co13Emp06 = 1\nAND co13CodPro IN ({codigos_sql_formatados})\n"
         f"ORDER BY {order_by_select};"
     )
@@ -508,19 +484,15 @@ if (
     st.subheader("2. Parâmetros de Alteração e Grid")
 
     st.markdown("**1. Selecione quais campos você deseja alterar:**")
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     alt_bloq = c1.checkbox("Bloqueado (co13Bloq)", value=False)
     alt_max = c2.checkbox("Preço Máx (co13PCoMax)", value=False)
     alt_min = c3.checkbox("Preço Mín (co13PCoMin)", value=False)
     alt_cus1 = c4.checkbox("Últ. Custo (co13UlCus1)", value=False)
-
-    c5, c6, c7, _ = st.columns(4)
     alt_cus2 = c5.checkbox("Últ. Valor Pago (co13UlCus2)", value=False)
-    alt_cus3 = c6.checkbox("Últ. Custo s/ Conv. (co13UlCus3)", value=False)
-    alt_cus4 = c7.checkbox("Últ. Valor Pago s/ Conv. (co13UlCus4)", value=False)
 
     st.markdown("**2. Regras de sincronização:**")
-    sync1, sync2, sync3 = st.columns(3)
+    sync1, sync2 = st.columns(2)
 
     pode_sync_precos = alt_max and alt_min
     sincronizar_precos = (
@@ -546,18 +518,6 @@ if (
         else False
     )
 
-    pode_sync_custos_sconv = alt_cus3 and alt_cus4
-    sincronizar_custos_sconv = (
-        sync3.toggle(
-            "Últ. Custo s/ Conv. = Últ. Valor Pago s/ Conv.",
-            value=pode_sync_custos_sconv,
-            disabled=not pode_sync_custos_sconv,
-            help="Requer que 'Últ. Custo s/ Conv.' e 'Últ. Valor Pago s/ Conv.' estejam ambos marcados acima.",
-        )
-        if pode_sync_custos_sconv
-        else False
-    )
-
     with st.expander(
         "⚡ Preenchimento Rápido em Lote (Aplicar em todos os itens selecionados)",
         expanded=True,
@@ -566,14 +526,13 @@ if (
             "Apenas os campos marcados acima estão liberados para preenchimento."
         )
 
-        # Linha 1 do Lote: Bloqueado, Preço Máx, Preço Mín
-        bl_r1_c1, bl_r1_c2, bl_r1_c3 = st.columns(3)
+        bl_c1, bl_c2, bl_c3, bl_c4, bl_c5 = st.columns(5)
 
-        desbloquear_lote = bl_r1_c1.checkbox(
+        desbloquear_lote = bl_c1.checkbox(
             "Mudar Bloqueado para 'N'", value=alt_bloq, disabled=not alt_bloq
         )
 
-        lote_pmax = bl_r1_c2.number_input(
+        lote_pmax = bl_c2.number_input(
             "Preço Máximo (R$)",
             min_value=0.0,
             step=0.5,
@@ -582,7 +541,7 @@ if (
         )
 
         val_default_pmin = lote_pmax if (sincronizar_precos and alt_max) else 0.0
-        lote_pmin = bl_r1_c3.number_input(
+        lote_pmin = bl_c3.number_input(
             "Preço Mínimo (R$)",
             min_value=0.0,
             step=0.5,
@@ -592,10 +551,7 @@ if (
         if sincronizar_precos and alt_max:
             lote_pmin = lote_pmax
 
-        # Linha 2 do Lote: Custos 1, 2, 3 e 4
-        bl_r2_c1, bl_r2_c2, bl_r2_c3, bl_r2_c4 = st.columns(4)
-
-        lote_cus1 = bl_r2_c1.number_input(
+        lote_cus1 = bl_c4.number_input(
             "Último Custo (R$)",
             min_value=0.0,
             step=0.5,
@@ -604,7 +560,7 @@ if (
         )
 
         val_default_cus2 = lote_cus1 if (sincronizar_custos and alt_cus1) else 0.0
-        lote_cus2 = bl_r2_c2.number_input(
+        lote_cus2 = bl_c5.number_input(
             "Último Valor Pago (R$)",
             min_value=0.0,
             step=0.5,
@@ -613,25 +569,6 @@ if (
         )
         if sincronizar_custos and alt_cus1:
             lote_cus2 = lote_cus1
-
-        lote_cus3 = bl_r2_c3.number_input(
-            "Últ. Custo s/ Conv. (R$)",
-            min_value=0.0,
-            step=0.5,
-            value=0.0,
-            disabled=not alt_cus3,
-        )
-
-        val_default_cus4 = lote_cus3 if (sincronizar_custos_sconv and alt_cus3) else 0.0
-        lote_cus4 = bl_r2_c4.number_input(
-            "Últ. Valor Pago s/ Conv. (R$)",
-            min_value=0.0,
-            step=0.5,
-            value=val_default_cus4 if (sincronizar_custos_sconv and alt_cus3) else 0.0,
-            disabled=not alt_cus4 or sincronizar_custos_sconv,
-        )
-        if sincronizar_custos_sconv and alt_cus3:
-            lote_cus4 = lote_cus3
 
         btn_aplicar_lote = st.button(
             "🚀 Aplicar Alterações ao Lote",
@@ -673,18 +610,6 @@ if (
                         df.loc[selecionados, "co13UlCus2"] = valor_cus2_aplicar
                         alterou_algo = True
 
-                if alt_cus3 and lote_cus3 > 0:
-                    df.loc[selecionados, "co13UlCus3"] = lote_cus3
-                    alterou_algo = True
-
-                if alt_cus4 or sincronizar_custos_sconv:
-                    valor_cus4_aplicar = (
-                        lote_cus3 if sincronizar_custos_sconv else lote_cus4
-                    )
-                    if valor_cus4_aplicar > 0:
-                        df.loc[selecionados, "co13UlCus4"] = valor_cus4_aplicar
-                        alterou_algo = True
-
                 if alterou_algo:
                     st.session_state["df_editado"] = df
                     st.success(
@@ -716,12 +641,6 @@ if (
         "co13UlCus2": st.column_config.NumberColumn(
             "Último Valor Pago", disabled=not alt_cus2, format="R$ %.2f"
         ),
-        "co13UlCus3": st.column_config.NumberColumn(
-            "Último Custo s/ Conversão", disabled=not alt_cus3, format="R$ %.2f"
-        ),
-        "co13UlCus4": st.column_config.NumberColumn(
-            "Último Valor Pago s/ Conversão", disabled=not alt_cus4, format="R$ %.2f"
-        ),
     }
 
     df_modificado = st.data_editor(
@@ -732,13 +651,10 @@ if (
         key="editor_grid",
     )
 
-    # Sincronização em tempo real na grid
     if sincronizar_precos:
         df_modificado["co13PCoMin"] = df_modificado["co13PCoMax"]
     if sincronizar_custos:
         df_modificado["co13UlCus2"] = df_modificado["co13UlCus1"]
-    if sincronizar_custos_sconv:
-        df_modificado["co13UlCus4"] = df_modificado["co13UlCus3"]
 
     st.session_state["df_editado"] = df_modificado
 
@@ -759,11 +675,8 @@ if (
                 alt_min,
                 alt_cus1,
                 alt_cus2,
-                alt_cus3,
-                alt_cus4,
                 sincronizar_precos,
                 sincronizar_custos,
-                sincronizar_custos_sconv,
             )
 
             if total_alterados > 0:
@@ -807,11 +720,8 @@ if (
                     alt_min,
                     alt_cus1,
                     alt_cus2,
-                    alt_cus3,
-                    alt_cus4,
                     sincronizar_precos,
                     sincronizar_custos,
-                    sincronizar_custos_sconv,
                 )
             )
 
